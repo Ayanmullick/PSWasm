@@ -1644,6 +1644,7 @@ internal sealed class PowerShellWasmAstExecutor(
             callbackLocals["input"] = invocation switch
             {
                 PowerShellWasmScriptBlockInvocation.Pipeline => new object?[] { input },
+                PowerShellWasmScriptBlockInvocation.SplitPredicate => Array.Empty<object?>().GetEnumerator(),
                 PowerShellWasmScriptBlockInvocation.PipelineBeginEnd or PowerShellWasmScriptBlockInvocation.Delegate
                     => Array.Empty<object?>(),
                 _ => executionContext.GetRawVariable("input")
@@ -1652,7 +1653,7 @@ internal sealed class PowerShellWasmAstExecutor(
             // List action delegates also use a fresh child scope, with the item passed as an argument and inherited $_.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/scriptblock.cs#L757-L810
             var childScope = invocation is PowerShellWasmScriptBlockInvocation.CalculatedProperty
-                or PowerShellWasmScriptBlockInvocation.Delegate;
+                or PowerShellWasmScriptBlockInvocation.Delegate or PowerShellWasmScriptBlockInvocation.SplitPredicate;
             if (!childScope)
             {
                 foreach (var parameter in scriptBlock.Body.Parameters)
@@ -2895,8 +2896,7 @@ internal sealed class PowerShellWasmAstExecutor(
             PowerShellWasmUnaryOperator.Not => !ToBoolean(value),
             PowerShellWasmUnaryOperator.BitwiseNot => BitwiseNot(value),
             PowerShellWasmUnaryOperator.Join => Join(value, string.Empty),
-            PowerShellWasmUnaryOperator.Split => SplitString(ToInvariantString(value), @"\s+", ignoreCase: true),
-            PowerShellWasmUnaryOperator.CaseSensitiveSplit => SplitString(ToInvariantString(value), @"\s+", ignoreCase: false),
+            PowerShellWasmUnaryOperator.Split or PowerShellWasmUnaryOperator.CaseSensitiveSplit => SplitWhitespace(value),
             _ => value ?? string.Empty
         };
     }
@@ -2930,15 +2930,17 @@ internal sealed class PowerShellWasmAstExecutor(
         }
 
         var right = await EvaluateExpressionAsync(binary.Right, cancellationToken);
+        if (binary.Operator is PowerShellWasmBinaryOperator.Split or PowerShellWasmBinaryOperator.CaseSensitiveSplit)
+            return await SplitAsync(left, right, binary.Operator == PowerShellWasmBinaryOperator.Split, cancellationToken);
         if (TryApplyCollectionComparison(left, binary.Operator, right, out var collectionComparison))
         {
             return collectionComparison;
         }
 
-        if (TryApplyCollectionStringOperator(left, binary.Operator, right, out var collectionStringValue))
-        {
-            return collectionStringValue;
-        }
+        if (binary.Operator is PowerShellWasmBinaryOperator.Replace or PowerShellWasmBinaryOperator.CaseSensitiveReplace &&
+            TryEnumerateCollectionOperatorOperand(left, out var items))
+            return items.Select(item => ReplaceString(item, right, binary.Operator == PowerShellWasmBinaryOperator.CaseSensitiveReplace))
+                .Cast<object?>().ToArray();
 
         return ApplyBinaryOperator(left, binary.Operator, right);
     }
@@ -3022,46 +3024,6 @@ internal sealed class PowerShellWasmAstExecutor(
             _ => false
         };
 
-    private static bool TryApplyCollectionStringOperator(
-        object? left,
-        PowerShellWasmBinaryOperator op,
-        object? right,
-        out object? value)
-    {
-        value = null;
-        if (!IsCollectionStringOperator(op) || !TryEnumerateCollectionOperatorOperand(left, out var items))
-        {
-            return false;
-        }
-
-        value = op switch
-        {
-            PowerShellWasmBinaryOperator.Replace => items
-                .Select(item => ReplaceString(item, right, caseSensitive: false))
-                .Cast<object?>()
-                .ToArray(),
-            PowerShellWasmBinaryOperator.CaseSensitiveReplace => items
-                .Select(item => ReplaceString(item, right, caseSensitive: true))
-                .Cast<object?>()
-                .ToArray(),
-            PowerShellWasmBinaryOperator.Split => items
-                .SelectMany(item => SplitString(ToInvariantString(item), ToInvariantString(right), ignoreCase: true))
-                .ToArray(),
-            PowerShellWasmBinaryOperator.CaseSensitiveSplit => items
-                .SelectMany(item => SplitString(ToInvariantString(item), ToInvariantString(right), ignoreCase: false))
-                .ToArray(),
-            _ => null
-        };
-
-        return value is not null;
-    }
-
-    private static bool IsCollectionStringOperator(PowerShellWasmBinaryOperator op) =>
-        op is PowerShellWasmBinaryOperator.Replace
-            or PowerShellWasmBinaryOperator.CaseSensitiveReplace
-            or PowerShellWasmBinaryOperator.Split
-            or PowerShellWasmBinaryOperator.CaseSensitiveSplit;
-
     private object? ApplyBinaryOperator(object? left, PowerShellWasmBinaryOperator op, object? right) =>
         op switch
         {
@@ -3076,8 +3038,6 @@ internal sealed class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.BitwiseAnd or PowerShellWasmBinaryOperator.BitwiseOr
                 or PowerShellWasmBinaryOperator.BitwiseXor => BitwiseBinary(left, right, op),
             PowerShellWasmBinaryOperator.Join => Join(left, right),
-            PowerShellWasmBinaryOperator.Split => SplitString(ToInvariantString(left), ToInvariantString(right), ignoreCase: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveSplit => SplitString(ToInvariantString(left), ToInvariantString(right), ignoreCase: false),
             PowerShellWasmBinaryOperator.ShiftLeft or PowerShellWasmBinaryOperator.ShiftRight => ShiftNumber(left, right, op),
             PowerShellWasmBinaryOperator.Equal => ValuesEqual(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotEqual => !ValuesEqual(left, right, caseSensitive: false),
@@ -3824,11 +3784,94 @@ internal sealed class PowerShellWasmAstExecutor(
         return Regex.Replace(ToInvariantString(left), pattern, replacement, RegexOptionsFor(caseSensitive));
     }
 
-    private static object?[] SplitString(string value, string pattern, bool ignoreCase)
+    // Adapted from ParserOps.SplitOperatorImpl: unpack the right operand once and apply the
+    // limit independently to each input string. Predicate callbacks use the browser script executor.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L494-L757
+    private async ValueTask<object> SplitAsync(object? left, object? right, bool ignoreCase, CancellationToken cancellationToken)
     {
-        var options = ignoreCase ? RegexOptions.CultureInvariant | RegexOptions.IgnoreCase : RegexOptions.CultureInvariant;
-        return Regex.Split(value, pattern, options).Cast<object?>().ToArray();
+        var args = EnumerateOperatorOperand(right).ToArray();
+        if (args.Length == 0) throw new InvalidOperationException("The -split operator requires a delimiter.");
+        var count = args.Length > 1 ? (int)CastValue("int", args[1])! : 0;
+        var rawOptions = args.Length > 2 ? PowerShellWasmOutput.AsNull(args[2]) : null;
+        var options = rawOptions is null or "" ? default : ParseSplitOptions(rawOptions);
+        var content = EnumerateOperatorOperand(left).Select(ToExpandableString);
+
+        if (args[0] is PowerShellWasmScriptBlock predicate)
+        {
+            if (rawOptions is not (null or ""))
+                throw new InvalidOperationException("Split options cannot be used with a script block delimiter.");
+            if (count is 1 or -1) return content.ToList();
+            var segments = new List<string>();
+            foreach (var item in content)
+                await SplitWithPredicateAsync(segments, item, predicate, count, cancellationToken);
+            return segments.ToArray();
+        }
+
+        // In PowerShell an explicit empty option string suppresses the implicit IgnoreCase flag.
+        if (ignoreCase && rawOptions is not "") options |= SplitOptions.IgnoreCase;
+        var pattern = ToExpandableString(args[0]);
+        if (options.HasFlag(SplitOptions.SimpleMatch))
+        {
+            if ((options & ~(SplitOptions.SimpleMatch | SplitOptions.IgnoreCase)) != 0)
+                throw new InvalidOperationException("SimpleMatch can only be combined with IgnoreCase.");
+            pattern = Regex.Escape(pattern);
+        }
+        var regexOptions = count < 0 ? RegexOptions.RightToLeft : RegexOptions.None;
+        if (options.HasFlag(SplitOptions.CultureInvariant)) regexOptions |= RegexOptions.CultureInvariant;
+        if (options.HasFlag(SplitOptions.IgnorePatternWhitespace)) regexOptions |= RegexOptions.IgnorePatternWhitespace;
+        if (options.HasFlag(SplitOptions.Multiline)) regexOptions |= RegexOptions.Multiline;
+        if (options.HasFlag(SplitOptions.Singleline)) regexOptions |= RegexOptions.Singleline;
+        if (options.HasFlag(SplitOptions.IgnoreCase)) regexOptions |= RegexOptions.IgnoreCase;
+        if (options.HasFlag(SplitOptions.ExplicitCapture)) regexOptions |= RegexOptions.ExplicitCapture;
+        var regex = new Regex(pattern, regexOptions);
+        return content.SelectMany(item => regex.Split(item, count < 0 ? unchecked(-count) : count)).ToArray();
     }
+
+    [Flags]
+    private enum SplitOptions
+    {
+        SimpleMatch = 1, RegexMatch = 2, CultureInvariant = 4, IgnorePatternWhitespace = 8,
+        Multiline = 16, Singleline = 32, IgnoreCase = 64, ExplicitCapture = 128
+    }
+
+    private static SplitOptions ParseSplitOptions(object value)
+    {
+        var text = IsOperatorCollection(value) ? string.Join(",", EnumerateOperatorOperand(value).Select(ToInvariantString))
+            : ToInvariantString(value);
+        if (Enum.TryParse<SplitOptions>(text, true, out var options) && (uint)options <= byte.MaxValue)
+            return options;
+        // PowerShell also accepts an unambiguous prefix for a single option.
+        var names = Enum.GetNames<SplitOptions>().Where(name => text.Length != 0 &&
+            name.StartsWith(text, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (names.Length == 1) return Enum.Parse<SplitOptions>(names[0]);
+        throw new InvalidOperationException($"Invalid split options '{text}'.");
+    }
+
+    private static async ValueTask SplitWithPredicateAsync(List<string> result, string item,
+        PowerShellWasmScriptBlock predicate, int count, CancellationToken cancellationToken)
+    {
+        var reverse = count < 0;
+        var first = result.Count;
+        var boundary = reverse ? item.Length : 0;
+        for (var i = reverse ? item.Length - 1 : 0; i >= 0 && i < item.Length; i += reverse ? -1 : 1)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // PowerShell passes the current character in $_ and the entire string and UTF-16 offset as arguments.
+            var output = await predicate.InvokeCallbackAsync(item[i].ToString(), new object?[] { item, i }, null,
+                PowerShellWasmScriptBlockInvocation.SplitPredicate, cancellationToken);
+            if (!ToBoolean(ToCapturedExpressionValue(output))) continue;
+            result.Add(reverse ? item[(i + 1)..boundary] : item[boundary..i]);
+            boundary = reverse ? i : i + 1;
+            if (count != 0 && result.Count - first + 1 == Math.Abs(count)) break;
+        }
+        result.Add(reverse ? item[..boundary] : item[boundary..]);
+        if (reverse) result.Reverse(first, result.Count - first);
+    }
+
+    // UnarySplitOperator trims each input string before splitting on whitespace. An empty string yields one field.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L481-L487
+    private string[] SplitWhitespace(object? value) => EnumerateOperatorOperand(value)
+        .SelectMany(item => Regex.Split(ToExpandableString(item).Trim(), @"\s+")).ToArray();
 
     private bool Contains(object? collection, object? value, bool caseSensitive) =>
         EnumerateOperatorOperand(collection).Any(item => ValuesEqual(item, value, caseSensitive));

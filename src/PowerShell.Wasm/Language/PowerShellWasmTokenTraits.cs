@@ -90,14 +90,13 @@ internal static class PowerShellWasmTokenTraits
             PowerShellWasmTokenKind.Bnot or PowerShellWasmTokenKind.Join or PowerShellWasmTokenKind.Isplit or
             PowerShellWasmTokenKind.Csplit;
 
+    // Match the TokenFlags.BinaryPrecedence values for the operators this runtime supports.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/token.cs
     public static int GetBinaryPrecedence(this PowerShellWasmTokenKind kind) =>
         kind switch
         {
-            PowerShellWasmTokenKind.QuestionQuestion => 1,
-            PowerShellWasmTokenKind.And or PowerShellWasmTokenKind.Or or PowerShellWasmTokenKind.Xor => 2,
-            PowerShellWasmTokenKind.Band or PowerShellWasmTokenKind.Bor or PowerShellWasmTokenKind.Bxor => 3,
-            PowerShellWasmTokenKind.DotDot => 4,
-            PowerShellWasmTokenKind.Format => 5,
+            PowerShellWasmTokenKind.And or PowerShellWasmTokenKind.Or or PowerShellWasmTokenKind.Xor => 1,
+            PowerShellWasmTokenKind.Band or PowerShellWasmTokenKind.Bor or PowerShellWasmTokenKind.Bxor => 2,
             PowerShellWasmTokenKind.Ieq or PowerShellWasmTokenKind.Ine or PowerShellWasmTokenKind.Ige or
                 PowerShellWasmTokenKind.Igt or PowerShellWasmTokenKind.Ilt or PowerShellWasmTokenKind.Ile or
                 PowerShellWasmTokenKind.Ilike or PowerShellWasmTokenKind.Inotlike or PowerShellWasmTokenKind.Imatch or
@@ -110,9 +109,12 @@ internal static class PowerShellWasmTokenTraits
                 PowerShellWasmTokenKind.Cmatch or PowerShellWasmTokenKind.Cnotmatch or PowerShellWasmTokenKind.Creplace or
                 PowerShellWasmTokenKind.Ccontains or PowerShellWasmTokenKind.Cnotcontains or PowerShellWasmTokenKind.Cin or
                 PowerShellWasmTokenKind.Cnotin or PowerShellWasmTokenKind.Csplit or PowerShellWasmTokenKind.Shl or
-                PowerShellWasmTokenKind.Shr or PowerShellWasmTokenKind.Join => 6,
-            PowerShellWasmTokenKind.Plus or PowerShellWasmTokenKind.Minus => 7,
-            PowerShellWasmTokenKind.Star or PowerShellWasmTokenKind.Slash or PowerShellWasmTokenKind.Remainder => 8,
+                PowerShellWasmTokenKind.Shr or PowerShellWasmTokenKind.Join => 5,
+            PowerShellWasmTokenKind.QuestionQuestion => 7,
+            PowerShellWasmTokenKind.Plus or PowerShellWasmTokenKind.Minus => 9,
+            PowerShellWasmTokenKind.Star or PowerShellWasmTokenKind.Slash or PowerShellWasmTokenKind.Remainder => 10,
+            PowerShellWasmTokenKind.Format => 12,
+            PowerShellWasmTokenKind.DotDot => 13,
             _ => 0
         };
 

@@ -273,18 +273,18 @@ public sealed class PowerShellWasmParser
         if (equals > 0 && !IsCommandSegment(tokens))
         {
             var valueTokens = tokens.Skip(equals + 1).ToArray();
+            var value = ParseAssignmentValue(valueTokens);
+            var statementValue = (value as StatementExpressionAst)?.Statement;
             if (TryReadAssignmentTargets(tokens, equals, out var variableNames))
             {
                 if (variableNames.Count == 1)
                 {
-                    return IsStatementAssignmentValue(valueTokens)
-                        ? new StatementAssignmentAst(variableNames[0], ParseStatement(valueTokens, requireCompleteExpressions))
-                        : new AssignmentStatementAst(variableNames[0], ParseValue(valueTokens));
+                    return statementValue is not null ? new StatementAssignmentAst(variableNames[0], statementValue)
+                        : new AssignmentStatementAst(variableNames[0], value);
                 }
 
-                return IsStatementAssignmentValue(valueTokens)
-                    ? new ParallelStatementAssignmentAst(variableNames, ParseStatement(valueTokens, requireCompleteExpressions))
-                    : new ParallelAssignmentStatementAst(variableNames, ParseValue(valueTokens));
+                return statementValue is not null ? new ParallelStatementAssignmentAst(variableNames, statementValue)
+                    : new ParallelAssignmentStatementAst(variableNames, value);
             }
 
             var target = ParseExpression(tokens.Take(equals).ToArray());
@@ -293,9 +293,8 @@ public sealed class PowerShellWasmParser
                 throw new InvalidOperationException("Expected one or more assignment targets before '='.");
             }
 
-            return IsStatementAssignmentValue(valueTokens)
-                ? new SettableStatementAssignmentAst(target, ParseStatement(valueTokens, requireCompleteExpressions))
-                : new SettableAssignmentStatementAst(target, ParseValue(valueTokens));
+            return statementValue is not null ? new SettableStatementAssignmentAst(target, statementValue)
+                : new SettableAssignmentStatementAst(target, value);
         }
 
         var pipelineChain = SplitTopLevelPipelineChain(tokens);
@@ -1631,7 +1630,7 @@ public sealed class PowerShellWasmParser
         expression = new SettableCompoundAssignmentExpressionAst(
             target,
             op,
-            ParseExpression(tokens.Skip(operatorPosition + 2).ToArray()));
+            ParseAssignmentValue(tokens.Skip(operatorPosition + 2).ToArray()));
         return true;
     }
 
@@ -1652,27 +1651,8 @@ public sealed class PowerShellWasmParser
         }
 
         // Grouped assignments emit their assigned value, including command or control-statement output on the right.
-        if (TryFindTopLevelCompoundAssignment(normalized, out var operatorPosition, out var assignmentOperator))
-        {
-            var target = new ExpressionParser(normalized.Take(operatorPosition).ToArray()).Parse(requireComplete: true);
-            if (IsSettableAssignmentTarget(target))
-            {
-                return new SettableCompoundAssignmentExpressionAst(target, assignmentOperator,
-                    ParseAssignmentValue(normalized.Skip(operatorPosition + 2).ToArray()));
-            }
-        }
-
-        var equals = FindAssignmentEquals(normalized);
-        if (equals > 0)
-        {
-            if (TryReadAssignmentTargets(normalized, equals, out var names) && names.Count > 1)
-                return new ParallelAssignmentExpressionAst(names, ParseAssignmentValue(normalized.Skip(equals + 1).ToArray()));
-            var target = new ExpressionParser(normalized.Take(equals).ToArray()).Parse(requireComplete: true);
-            if (IsSimpleAssignmentTarget(target))
-            {
-                return new SettableAssignmentExpressionAst(target, ParseAssignmentValue(normalized.Skip(equals + 1).ToArray()));
-            }
-        }
+        if (!IsCommandSegment(normalized) && FindAssignmentEquals(normalized) > 0)
+            return ParseAssignmentValue(normalized);
 
         var chain = SplitTopLevelPipelineChain(normalized);
         if (chain.Segments.Count > 1)
@@ -1685,11 +1665,6 @@ public sealed class PowerShellWasmParser
 
         var statement = ParsePipeline(normalized);
         return statement is ExpressionStatementAst expression ? expression.Expression : new StatementExpressionAst(statement);
-
-        static ExpressionAst ParseAssignmentValue(IReadOnlyList<PowerShellWasmToken> valueTokens) =>
-            IsStatementAssignmentValue(valueTokens)
-                ? new StatementExpressionAst(ParseStatement(valueTokens))
-                : new ExpressionParser(valueTokens).Parse(requireComplete: true);
 
         static StatementAst ParsePipeline(IReadOnlyList<PowerShellWasmToken> pipelineTokens)
         {
@@ -1896,10 +1871,50 @@ public sealed class PowerShellWasmParser
             !second.Text.StartsWith(".", StringComparison.Ordinal);
     }
 
-    private static bool IsStatementAssignmentValue(IReadOnlyList<PowerShellWasmToken> tokens) =>
-        IsCommandSegment(tokens) ||
-        SplitTopLevelPipelineChain(tokens).Segments.Count > 1 ||
-        SplitTopLevel(tokens, PowerShellWasmTokenKind.Pipe).Count > 1;
+    // In PowerShell the right operand of assignment is a statement. A nested assignment supplies its
+    // assigned value; other statements supply their captured output.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/Parser.cs
+    private static ExpressionAst ParseAssignmentValue(IReadOnlyList<PowerShellWasmToken> tokens)
+    {
+        List<(int Start, int EqualsIndex)>? targets = null;
+        var start = 0;
+        var statementValue = false;
+        while (start < tokens.Count)
+        {
+            if (IsCommandNameToken(tokens[start])) { statementValue = true; break; }
+            var separator = FindAssignmentOrPipelineSeparator(tokens, start);
+            if (separator == tokens.Count) break;
+            if (IsPipelineSeparator(tokens[separator].Kind)) { statementValue = true; break; }
+            if (separator == start) throw new InvalidOperationException("Expected an assignment target before '='.");
+            (targets ??= []).Add((start, separator));
+            start = separator + 1;
+        }
+
+        var rhs = start == 0 ? tokens : tokens.Skip(start).ToArray();
+        ExpressionAst value = statementValue
+            ? new StatementExpressionAst(ParseStatement(rhs, requireCompleteExpressions: true))
+            : new ExpressionParser(rhs).Parse(requireComplete: true);
+        if (targets is null) return value;
+
+        // The operators associate right to left. Parse each target once without recopying the remaining chain.
+        for (var i = targets.Count - 1; i >= 0; i--)
+        {
+            var (first, equals) = targets[i];
+            var compound = TryReadCompoundAssignmentOperator(tokens[equals - 1], tokens[equals], out var op);
+            var lhs = tokens.Skip(first).Take(equals - first - (compound ? 1 : 0)).ToArray();
+            if (!compound && lhs.Length > 1 && TryReadAssignmentTargets(lhs, lhs.Length, out var names))
+            {
+                value = new ParallelAssignmentExpressionAst(names, value);
+                continue;
+            }
+            var target = new ExpressionParser(lhs).Parse(requireComplete: true);
+            if (!(compound ? IsSettableAssignmentTarget(target) : IsSimpleAssignmentTarget(target)))
+                throw new InvalidOperationException("Expected an assignable expression before the assignment operator.");
+            value = compound ? new SettableCompoundAssignmentExpressionAst(target, op, value)
+                : new SettableAssignmentExpressionAst(target, value);
+        }
+        return value;
+    }
 
     private static bool TryParseCompoundAssignmentStatement(
         IReadOnlyList<PowerShellWasmToken> tokens,
@@ -1908,13 +1923,12 @@ public sealed class PowerShellWasmParser
         statement = null!;
         if (tokens.Count < 4 ||
             tokens[0].Kind != PowerShellWasmTokenKind.Variable ||
-            !TryMapCompoundAssignmentOperator(tokens[1].Kind, out var op) ||
-            tokens[2].Kind != PowerShellWasmTokenKind.Equals)
+            !TryReadCompoundAssignmentOperator(tokens[1], tokens[2], out var op))
         {
             return false;
         }
 
-        statement = new CompoundAssignmentStatementAst(tokens[0].Text, op, ParseExpression(tokens.Skip(3).ToArray()));
+        statement = new CompoundAssignmentStatementAst(tokens[0].Text, op, ParseAssignmentValue(tokens.Skip(3).ToArray()));
         return true;
     }
 
@@ -1937,7 +1951,7 @@ public sealed class PowerShellWasmParser
         statement = new SettableCompoundAssignmentStatementAst(
             target,
             op,
-            ParseExpression(tokens.Skip(operatorPosition + 2).ToArray()));
+            ParseAssignmentValue(tokens.Skip(operatorPosition + 2).ToArray()));
         return true;
     }
 
@@ -2000,17 +2014,19 @@ public sealed class PowerShellWasmParser
         out int operatorPosition,
         out PowerShellWasmBinaryOperator op)
     {
+        operatorPosition = -1;
+        op = default;
+        if (IsCommandSegment(tokens)) return false;
         var depth = 0;
         for (var i = 0; i + 1 < tokens.Count; i++)
         {
-            if (depth == 0 && IsPipelineSeparator(tokens[i].Kind))
+            // A later compound operator belongs to the right operand of the first assignment.
+            if (depth == 0 && (tokens[i].Kind == PowerShellWasmTokenKind.Equals || IsPipelineSeparator(tokens[i].Kind)))
             {
                 break;
             }
 
-            if (depth == 0 &&
-                tokens[i + 1].Kind == PowerShellWasmTokenKind.Equals &&
-                TryMapCompoundAssignmentOperator(tokens[i].Kind, out op))
+            if (depth == 0 && TryReadCompoundAssignmentOperator(tokens[i], tokens[i + 1], out op))
             {
                 operatorPosition = i;
                 return true;
@@ -2019,13 +2035,13 @@ public sealed class PowerShellWasmParser
             UpdateDepth(tokens[i], ref depth);
         }
 
-        operatorPosition = -1;
-        op = default;
         return false;
     }
 
-    private static bool TryMapCompoundAssignmentOperator(PowerShellWasmTokenKind kind, out PowerShellWasmBinaryOperator op)
+    private static bool TryReadCompoundAssignmentOperator(PowerShellWasmToken first, PowerShellWasmToken equals,
+        out PowerShellWasmBinaryOperator op)
     {
+        var kind = first.Kind;
         op = kind switch
         {
             PowerShellWasmTokenKind.Plus => PowerShellWasmBinaryOperator.Add,
@@ -2037,8 +2053,9 @@ public sealed class PowerShellWasmParser
             _ => default
         };
 
-        return kind is PowerShellWasmTokenKind.Plus or PowerShellWasmTokenKind.Minus or PowerShellWasmTokenKind.Star or
-            PowerShellWasmTokenKind.Slash or PowerShellWasmTokenKind.Remainder or PowerShellWasmTokenKind.QuestionQuestion;
+        return equals.Kind == PowerShellWasmTokenKind.Equals && Contiguous(first, equals) &&
+            kind is PowerShellWasmTokenKind.Plus or PowerShellWasmTokenKind.Minus or PowerShellWasmTokenKind.Star or
+                PowerShellWasmTokenKind.Slash or PowerShellWasmTokenKind.Remainder or PowerShellWasmTokenKind.QuestionQuestion;
     }
 
     private static bool IsKeyword(IReadOnlyList<PowerShellWasmToken> tokens, int position, string keyword) =>
@@ -2066,13 +2083,9 @@ public sealed class PowerShellWasmParser
     private static IReadOnlyList<PowerShellWasmToken> ReadStatementTokens(IReadOnlyList<PowerShellWasmToken> tokens, ref int position)
     {
         var start = position;
-        var tryStart = FindTryStatementStart(tokens, start);
-        if (tryStart >= 0) return ReadTryStatementTokens(tokens, ref position, tryStart);
+        var blockStart = FindBlockStatementStart(tokens, start);
+        if (blockStart >= 0) return ReadBlockStatementTokens(tokens, ref position, blockStart);
         var depth = 0;
-        // FunctionDeclarationRule skips newlines throughout the header, including before an optional signature and body.
-        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L5316-L5446
-        var leadingFunction = IsKeyword(tokens, start, "function");
-        var functionBodyStarted = false;
         var leadingParamBlock = IsKeyword(tokens, start, "param") &&
             CurrentKind(tokens, start + 1) == PowerShellWasmTokenKind.LParen;
         var leadingMetadataAttribute =
@@ -2089,10 +2102,7 @@ public sealed class PowerShellWasmParser
 
             if (depth == 0 && token.Kind is PowerShellWasmTokenKind.NewLine or PowerShellWasmTokenKind.Semicolon)
             {
-                if (token.Kind == PowerShellWasmTokenKind.NewLine &&
-                    (leadingFunction && !functionBodyStarted || IsTryContinuation(tokens, start, position) ||
-                        IsIfContinuation(tokens, start, position) ||
-                        !IsStatementBoundaryNewLine(tokens, position, start)))
+                if (token.Kind == PowerShellWasmTokenKind.NewLine && !IsStatementBoundaryNewLine(tokens, position, start))
                 {
                     position++;
                     continue;
@@ -2101,7 +2111,6 @@ public sealed class PowerShellWasmParser
                 break;
             }
 
-            if (leadingFunction && depth == 0 && token.Kind == PowerShellWasmTokenKind.LBrace) functionBodyStarted = true;
             UpdateDepth(token, ref depth);
             position++;
 
@@ -2124,58 +2133,85 @@ public sealed class PowerShellWasmParser
         !(CurrentKind(tokens, position + 1) == PowerShellWasmTokenKind.LBracket &&
             Contiguous(tokens[position], tokens[position + 1]));
 
-    private static int FindTryStatementStart(IReadOnlyList<PowerShellWasmToken> tokens, int start)
+    private static bool StartsBlockStatement(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
+        IsKeyword(tokens, position, "if") || IsKeyword(tokens, position, "foreach") || IsKeyword(tokens, position, "for") ||
+        IsKeyword(tokens, position, "while") || IsKeyword(tokens, position, "do") || IsKeyword(tokens, position, "switch") ||
+        IsKeyword(tokens, position, "try") || IsKeyword(tokens, position, "function");
+
+    private static int FindBlockStatementStart(IReadOnlyList<PowerShellWasmToken> tokens, int start)
     {
-        if (IsKeyword(tokens, start, "try")) return start;
+        if (StartsBlockStatement(tokens, start)) return start;
+        if (IsCommandNameToken(tokens[start])) return -1;
+        var targetStart = start;
         var depth = 0;
         for (var i = start; i < tokens.Count; i++)
         {
-            if (depth == 0 && tokens[i].Kind is PowerShellWasmTokenKind.NewLine or PowerShellWasmTokenKind.Semicolon or
-                PowerShellWasmTokenKind.EndOfInput or PowerShellWasmTokenKind.Pipe) break;
+            if (depth == 0 && (tokens[i].Kind is PowerShellWasmTokenKind.Semicolon or PowerShellWasmTokenKind.EndOfInput ||
+                IsPipelineSeparator(tokens[i].Kind) || tokens[i].Kind == PowerShellWasmTokenKind.NewLine &&
+                IsStatementBoundaryNewLine(tokens, i, targetStart))) break;
             if (depth == 0 && tokens[i].Kind == PowerShellWasmTokenKind.Equals)
             {
                 var next = i + 1;
                 while (CurrentKind(tokens, next) == PowerShellWasmTokenKind.NewLine) next++;
-                if (!IsKeyword(tokens, next, "try")) return -1;
-                // Equals inside a command argument (for example, label=try) is not statement assignment.
-                try
-                {
-                    var target = new ExpressionParser(tokens.Skip(start).Take(i - start).ToArray()).Parse(requireComplete: true);
-                    return IsSimpleAssignmentTarget(target) ? next : -1;
-                }
-                catch (InvalidOperationException) { return -1; }
+                // Only find the boundary here. ParseStatement validates the targets once it has the full statement.
+                if (StartsBlockStatement(tokens, next)) return next;
+                if (next >= tokens.Count || IsCommandNameToken(tokens[next])) return -1;
+                targetStart = next;
+                i = next - 1;
+                continue;
             }
             UpdateDepth(tokens[i], ref depth);
         }
         return -1;
     }
 
-    // A completed try/catch/finally is a statement boundary even without a semicolon.
-    // Newlines may separate a clause keyword, its filters, and its body; semicolons may not.
+    // Native statement rules return after their body and any attached clauses, even when the next statement
+    // starts on the same line. Here the token reader finds that boundary before the individual rule parses it.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/Parser.cs#L1729
+    // Function declaration headers and try clauses can span lines before the body starts:
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L5316-L5446
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L5494-L5669
-    private static IReadOnlyList<PowerShellWasmToken> ReadTryStatementTokens(
-        IReadOnlyList<PowerShellWasmToken> tokens, ref int position, int tryStart)
+    private static IReadOnlyList<PowerShellWasmToken> ReadBlockStatementTokens(
+        IReadOnlyList<PowerShellWasmToken> tokens, ref int position, int blockStart)
     {
         var start = position;
-        position = tryStart;
+        position = blockStart;
         var depth = 0;
-        var inFinally = false;
+        var allowsHandler = IsKeyword(tokens, blockStart, "try");
+        var allowsElse = IsKeyword(tokens, blockStart, "if");
+        var doLoop = IsKeyword(tokens, blockStart, "do");
+        var closingToken = PowerShellWasmTokenKind.RBrace;
         while (position < tokens.Count && tokens[position].Kind != PowerShellWasmTokenKind.EndOfInput)
         {
             var token = tokens[position];
             if (depth == 0 && token.Kind == PowerShellWasmTokenKind.Semicolon) break;
-            if (depth == 0 && IsKeyword(tokens, position, "finally")) inFinally = true;
             UpdateDepth(token, ref depth);
             position++;
-            if (depth != 0 || token.Kind != PowerShellWasmTokenKind.RBrace) continue;
+            if (depth != 0 || token.Kind != closingToken) continue;
 
             var next = position;
             while (CurrentKind(tokens, next) == PowerShellWasmTokenKind.NewLine) next++;
-            if (!inFinally && (IsCatchClauseStart(tokens, next) || IsKeyword(tokens, next, "finally")))
+            if (allowsHandler && (IsCatchClauseStart(tokens, next) || IsKeyword(tokens, next, "finally")))
             {
+                allowsHandler = !IsKeyword(tokens, next, "finally");
                 position = next;
                 continue;
             }
+            if (allowsElse && (IsKeyword(tokens, next, "elseif") || IsKeyword(tokens, next, "else")))
+            {
+                allowsElse = !IsKeyword(tokens, next, "else");
+                position = next;
+                continue;
+            }
+            if (doLoop && closingToken == PowerShellWasmTokenKind.RBrace &&
+                (IsKeyword(tokens, next, "while") || IsKeyword(tokens, next, "until")))
+            {
+                position = next;
+                closingToken = PowerShellWasmTokenKind.RParen;
+                continue;
+            }
+            if (IsPipelineSeparator(CurrentKind(tokens, next)))
+                throw new InvalidOperationException("A pipeline operator cannot follow a completed block statement.");
             break;
         }
         return RemoveTopLevelNewLines(tokens.Skip(start).Take(position - start).ToArray());
@@ -2287,23 +2323,20 @@ public sealed class PowerShellWasmParser
 
     private static int FindAssignmentEquals(IReadOnlyList<PowerShellWasmToken> tokens)
     {
+        var separator = FindAssignmentOrPipelineSeparator(tokens, 0);
+        return separator < tokens.Count && tokens[separator].Kind == PowerShellWasmTokenKind.Equals ? separator : -1;
+    }
+
+    private static int FindAssignmentOrPipelineSeparator(IReadOnlyList<PowerShellWasmToken> tokens, int start)
+    {
         var depth = 0;
-        for (var i = 0; i < tokens.Count; i++)
+        for (var i = start; i < tokens.Count; i++)
         {
-            if (depth == 0 && IsPipelineSeparator(tokens[i].Kind))
-            {
-                break;
-            }
-
-            if (depth == 0 && tokens[i].Kind == PowerShellWasmTokenKind.Equals)
-            {
+            if (depth == 0 && (tokens[i].Kind == PowerShellWasmTokenKind.Equals || IsPipelineSeparator(tokens[i].Kind)))
                 return i;
-            }
-
             UpdateDepth(tokens[i], ref depth);
         }
-
-        return -1;
+        return tokens.Count;
     }
 
     private static bool TryReadBracketAnnotation(
@@ -2460,8 +2493,7 @@ public sealed class PowerShellWasmParser
         private ExpressionAst ParseAssignment()
         {
             if (Current.Kind == PowerShellWasmTokenKind.Variable &&
-                TryMapCompoundAssignmentOperator(Peek(1).Kind, out var compoundOperator) &&
-                Peek(2).Kind == PowerShellWasmTokenKind.Equals)
+                TryReadCompoundAssignmentOperator(Peek(1), Peek(2), out var compoundOperator))
             {
                 var variable = Current.Text;
                 _position += 3;

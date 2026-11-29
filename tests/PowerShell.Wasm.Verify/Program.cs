@@ -28,6 +28,9 @@ var tests = new (string Name, Func<ValueTask> Run)[]
     ("parameter binding", ParameterBindingVerification.VerifyAsync),
     ("parameter declaration grammar and type constraints", ParameterGrammarVerification.VerifyAsync),
     ("parenthesized expression grammar", ParenthesizedExpressionVerification.VerifyAsync),
+    ("complete top-level expressions", VerifyCompleteExpressionsAsync),
+    ("block statement boundaries", BlockStatementBoundaryVerification.VerifyAsync),
+    ("split operator operands", SplitOperatorVerification.VerifyAsync),
     ("operators and expressions", VerifyOperatorsAsync),
     ("arithmetic operand semantics", ArithmeticVerification.VerifyAsync),
     ("numeric operators and promotion", NumericOperatorVerification.VerifyAsync),
@@ -94,6 +97,27 @@ foreach (var test in tests)
     {
         Console.Error.WriteLine($"FAIL {test.Name}: {error}");
         Environment.ExitCode = 1;
+    }
+}
+
+static async ValueTask VerifyCompleteExpressionsAsync()
+{
+    var runtime = new PowerShellWasmRuntime();
+    await runtime.ExecuteAsync("$marker = 'original'");
+    foreach (var script in new[] { "1 2", "1 +", "1 )", "1 |" })
+    {
+        try
+        {
+            await runtime.ExecuteAsync("$marker = 'changed'; " + script);
+        }
+        catch (InvalidOperationException)
+        {
+            var result = await runtime.ExecuteAsync("$marker");
+            if (result.Output.SequenceEqual(["original"])) continue;
+            throw new InvalidOperationException($"Statements ran before the syntax error in: {script}");
+        }
+
+        throw new InvalidOperationException($"Expected a top-level syntax error for: {script}");
     }
 }
 

@@ -176,6 +176,9 @@ $numbers = @(10,20)
 $previous = $numbers[$cursor++]++
 "$previous|$cursor|$($numbers -join ',')" # target evaluated once: 10|1|11,20
 ($var = 1 + 2) -eq 3
+$total = 10
+$total += $bonus = if ($numbers.Count -gt 1) { 2 } else { 0 }
+"Bonus $bonus, total $total"  # Bonus 2, total 12
 Write-Output 'chain-left' && Write-Output 'chain-right'
 Write-Error 'chain-error' || Write-Output 'chain-recovered'
 $array = 22,5,10,8,12
@@ -411,6 +414,7 @@ $Matches.Domain
 $Matches.User
 'Hello World' -replace @('(\w+) \w+', '$1 Browser')
 'a1 b22 c333' -split '\s+'
+('key=a=b' -split '=',2) -join ' | '  # key | a=b
 switch -Regex ('browser-42') {
     'browser-(?<Id>\d+)' { 'browser-' + $Matches.Id }
     default { 'fallback' }

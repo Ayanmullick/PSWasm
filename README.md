@@ -71,7 +71,9 @@ Single-quoted strings stay literal; double-quoted strings expand variables and s
 
 Numeric literals include hexadecimal/binary notation, exponents, size multipliers, and typed suffixes. See [numeric literals](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#numeric-literals) for integer widths, decimal precision, and arbitrary-size integers.
 
-Use `[int]$Count = 1` to retain a variable's type across later assignments. See [typed variables](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#typed-variables) for conversion, arrays, scope, and assignment results.
+Use a split limit to keep the rest of a field intact. For example, `'key=a=b' -split '=',2` returns `key` and `a=b`. See the [operator examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#operators) for split options and range precedence.
+
+Use `[int]$Count = 1` to retain a variable's type across later assignments. See [typed variables](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#typed-variables) for conversion, arrays, scope, and assignment results. Compound and chained assignments can also capture output from a command, pipeline, or `if` statement. See the [assignment examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#member-and-index-assignment).
 
 Use `$local:Name`, `$script:Name`, `$global:Name`, or `$private:Name` to select variable scope explicitly. See [variable scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#variable-scope) for visibility, session lifetime, and variable-command `-Scope` arguments.
 

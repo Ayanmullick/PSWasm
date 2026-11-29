@@ -5,6 +5,179 @@ internal static class AssignmentEvaluationVerification
     public static async ValueTask VerifyAsync()
     {
         // Expected output is cross-checked with native PowerShell, including evaluation order and failed writes.
+        await VerifyAsync("a chained command preserves an equals sign in the argument",
+            "$a=$b=Write-Output key=value; $a; $b",
+            ["key=value", "key=value"]);
+
+        await VerifyAsync("compound array assignment collects foreach output before the next statement",
+            "$a=@('seed'); $a += foreach($v in 1,2){$v+1} 'after'; $a -join ','",
+            ["after", "seed,2,3"]);
+
+        await VerifyAsync("chained variable assignment collects switch output before the next statement",
+            "$a=$b=switch(1,2){1{'x'} 2{'y'}} 'after'; $a -join ','; $b -join ','",
+            ["after", "x,y", "x,y"]);
+
+        await VerifyAsync("outer parallel assignment splits the inner variable result",
+            "$a,$b=$v=if($true){1;2;3} 'after'; $a; $b -join ','; $v -join ','",
+            ["after", "1", "2,3", "1,2,3"]);
+
+        await VerifyAsync("inner parallel assignment supplies the assigned tuple to the outer variable",
+            "$outer=$a,$b=if($true){1;2;3} 'after'; $outer.Count; $outer[1] -join ','; $a; $b -join ','",
+            ["after", "2", "2,3", "1", "2,3"]);
+
+        await VerifyAsync("browser sample assigns the bonus and adds it to the total",
+            "$numbers=@(10,20); $total=10; $total += $bonus = if ($numbers.Count -gt 1) { 2 } else { 0 }; \"Bonus $bonus, total $total\"",
+            ["Bonus 2, total 12"]);
+
+        await VerifyRecordsAsync("return-streams", """
+$s=@{v=5}
+function F {
+    $s.v += if($true){ 'first'; Write-Warning 'before'; 'second'; return 7 }
+    'unreachable'
+}
+F
+$s.v
+""", [new("Warning", "before"), new("Output", "first"), new("Output", "second"), new("Output", "7"), new("Output", "5")]);
+
+        await VerifyAsync("break-before-commit", """
+$s=5
+foreach($n in 1,2){ $s += if($true){ 'captured'; break }; 'unreachable' }
+$s
+""", ["captured", "5"]);
+
+        await VerifyAsync("continue-before-commit", """
+$s=5
+foreach($n in 1,2){ $s += if($n -eq 1){ 'captured'; continue } else { 3 }; 'stored' }
+$s
+""", ["captured", "stored", "8"]);
+
+        await VerifyAsync("throw-before-commit", """
+$a=2; $b=3
+try { $a=$b=try { 'captured'; throw 'stop' } finally { 'final' } } catch { 'caught' }
+$a; $b
+""", ["caught", "2", "3"]);
+
+        await VerifyAsync("try-finally-return", """
+$s=@{v=5;log=''}
+function F {
+    $s.v=try { 'captured'; return 7 } finally { $s.log+='F'; 'final' }
+    'unreachable'
+}
+F; $s.v; $s.log
+""", ["captured", "7", "final", "5", "F"]);
+
+        await VerifyRecordsAsync("successful-streams", """
+$a=$b=try { Write-Warning 'w1'; 'one' } finally { Write-Warning 'w2'; 'two' } 'after'
+$a -join ','; $b -join ','
+""", [new("Warning", "w1"), new("Warning", "w2"), new("Output", "after"), new("Output", "one,two"), new("Output", "one,two")]);
+
+        await VerifyRecordsAsync("throw-streams", """
+$a=2; $b=3
+try { $a+=$b=if($true){ Write-Warning 'before'; 7; throw 'stop' } } catch { Write-Warning 'caught'; 'caught-output' }
+$a; $b
+""", [new("Warning", "before"), new("Warning", "caught"), new("Output", "caught-output"), new("Output", "2"), new("Output", "3")]);
+
+        await VerifyRecordsAsync("write-error-nonterminating", """
+$a=@('old')
+$a += if($true){ Write-Error -Message 'handled' -ErrorAction Continue; 1; 2 } 'after'
+$a -join ','
+""", [new("Error", "handled"), new("Output", "after"), new("Output", "old,1,2")]);
+
+        await VerifyAsync("chained-return-preserves-targets", """
+$s=@{a=2;b=3}
+function F {
+    $s.a += $s.b = if($true){ 'before'; return 8 }
+    'unreachable'
+}
+F; $s.a; $s.b
+""", ["before", "8", "2", "3"]);
+
+        await VerifyParseRejectionAsync("spaced-plus-assignment", "$Guard='changed'; $a=1; $a + = if($true){2}");
+        await VerifyParseRejectionAsync("comment-separated-coalescing-assignment", "$Guard='changed'; $a=$null; $a ??<# separator #>= if($true){3}");
+
+        await VerifyAsync("compound variable if output order",
+            "$n=10; $n+=if($true){2}else{4} 'after'; $n", ["after", "12"]);
+
+        await VerifyAsync("compound variable arithmetic blocks",
+            "$n=36; $n/=if($true){3}; $n-=try{2}catch{0}; $n*=if($false){9}else{5}; $n%=if($true){7}; $n", ["1"]);
+
+        await VerifyAsync("compound variable preserves old value",
+            "$n=5; $n+=if($true){$n=40; 2}; $n", ["7"]);
+
+        await VerifyAsync("compound string and multiple block results",
+            "$s='a'; $s+=if($true){'b'}; $s; $v=@(1); $v+=try{2}finally{3} 'after'; $v -join ','", ["ab", "after", "1,2,3"]);
+
+        await VerifyAsync("compound index captures receiver before block", """
+$i=0;
+$old=@(10,20);
+$h=@{items=$old};
+$h.items[$i++]+=if($true){$old[0]=70;
+$h.items=@(30,40);
+2} 'after';
+$i;
+$old -join ',';
+$h.items -join ','
+""", ["after", "1", "12,20", "30,40"]);
+
+        await VerifyAsync("compound computed member captures name before block", """
+$s=@{key='A';
+obj=@{A=3;B=4}};
+$s.obj.($s.key)*=if($true){$s.key='B';3} 'after';
+$s.obj.A;
+$s.obj.B
+""", ["after", "9", "4"]);
+
+        await VerifyAsync("null coalescing block skips side effects",
+            "$touch=0; $n=0; $n ??= if($true){$touch++; 4} 'after'; $n; $touch", ["after", "0", "0"]);
+
+        await VerifyAsync("null coalescing index captures null slot",
+            "$i=0; $a=@($null,3); $a[$i++] ??= if($true){$a[0]=40; 2} 'after'; $i; $a -join ','", ["after", "1", "2,3"]);
+
+        await VerifyAsync("null coalescing member skips throwing block",
+            "$h=@{x=$false}; $h.x ??= try{throw 'bad'}finally{throw 'bad-finally'} 'after'; $h.x", ["after", "False"]);
+
+        await VerifyAsync("chained simple assignments share captured block output",
+            "$a=$b=try{1}finally{2} 'after'; $a -join ','; $b -join ','", ["after", "1,2", "1,2"]);
+
+        await VerifyAsync("chained compound assignment",
+            "$a=10;$b=3;$a+=$b*=if($true){4} 'after'; $a;$b", ["after", "22", "12"]);
+
+        await VerifyAsync("chained assignment captures empty output",
+            "$a=$b=if($false){1} 'after'; $null -eq $a; $null -eq $b", ["after", "True", "True"]);
+
+        await VerifyAsync("chained index assignments evaluate in native order",
+            "$i=0; $a=@(10,20); $a[$i++]=$a[$i++]=if($true){$i=0; 8} 'after'; $i; $a -join ','", ["after", "2", "8,8"]);
+
+        await VerifyAsync("parenthesized block compound result emitted",
+            "$a=3; ($a+=if($true){4}); $a", ["7", "7"]);
+
+        await VerifyAsync("failed block does not write chained targets",
+            "$a=2; $b=3; try{$a+=$b=if($true){throw 'stop'}}catch{'caught'} 'after'; $a; $b", ["caught", "after", "2", "3"]);
+
+        await VerifyAsync("short circuit outer chained coalescing",
+            "$a='keep';$b=1;$n=0;$a ??= $b+=if($true){$n++;4} 'after';$a;$b;$n", ["after", "keep", "1", "0"]);
+
+        await VerifyAsync("chained variable assigned function output",
+            "function Get-Pair { 3; 4 }; $a=$b=Get-Pair; $a -join ','; $b -join ','", ["3,4", "3,4"]);
+
+        await VerifyAsync("compound command rhs delivery",
+            "$a=2; $a+=Write-Output 3; $a", ["5"]);
+
+        await VerifyAsync("compound pipeline rhs delivery",
+            "$a=@('old'); $a+=1,2 | ForEach-Object { $_ + 1 }; $a -join ','", ["old,2,3"]);
+
+        await VerifyAsync("parenthesized chain result precedes next statement",
+            "$a=1; $b=2; ($a=$b+=if($true){3}); 'after';$a;$b", ["5", "after", "5", "5"]);
+
+        await VerifyAsync("early return from rhs unwinds through compound assignment",
+            "function Get-Guard { $n=1; $n+=if($true){return 7}; 'unreachable' }; Get-Guard; 'after'", ["7", "after"]);
+
+        await VerifyAsync("block compound inside hashtable value",
+            "$a=2; $h=@{value=($a+=if($true){1})}; $h.value; $a", ["3", "3"]);
+
+        await VerifyAsync("typed chained block assignment",
+            "[int]$n=$text=if($true){'02'} 'after';$n;$text", ["after", "2", "02"]);
+
         await VerifyAsync("index prefix and postfix evaluate keys once", """
 $i=0; $a=@(10,20); $r=$a[$i++]++; "$r|$i|$($a -join ',')"
 $i=0; $a=@(10,20); $r=++$a[$i++]; "$r|$i|$($a -join ',')"
@@ -303,6 +476,26 @@ $result=(1 && Write-Output =); $result.Count; $result -join ',';
                 $"Assignment evaluation ({scenario}) expected:{Environment.NewLine}{string.Join(Environment.NewLine, expected)}" +
                 $"{Environment.NewLine}Actual:{Environment.NewLine}{result.Text}");
         }
+    }
+
+    private static async ValueTask VerifyRecordsAsync(string name, string script, PowerShellWasmOutputRecord[] expected)
+    {
+        var result = await new PowerShellWasmRuntime().ExecuteAsync(script);
+        if (!result.Records.SequenceEqual(expected))
+            throw new InvalidOperationException($"Assignment evaluation ({name}): expected {string.Join(" | ", expected.AsEnumerable())}; actual {string.Join(" | ", result.Records)}.");
+    }
+
+    private static async ValueTask VerifyParseRejectionAsync(string name, string script)
+    {
+        var runtime = new PowerShellWasmRuntime();
+        await runtime.ExecuteAsync("$Guard='unchanged'");
+        try { await runtime.ExecuteAsync(script); }
+        catch (InvalidOperationException)
+        {
+            if ((await runtime.ExecuteAsync("$Guard")).Text == "unchanged") return;
+            throw new InvalidOperationException($"Assignment evaluation ({name}) changed the session before rejecting the script.");
+        }
+        throw new InvalidOperationException($"Assignment evaluation ({name}) accepted a separated assignment operator.");
     }
 }
 
