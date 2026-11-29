@@ -12,6 +12,7 @@ var tests = new (string Name, Func<ValueTask> Run)[]
     ("collection member and method enumeration", MemberEnumerationVerification.VerifyAsync),
     ("indexing and slice shape", IndexingVerification.VerifyAsync),
     ("hashtable value statements and expressions", HashtableValueVerification.VerifyAsync),
+    ("hashtable keys and dictionary subscripts", HashtableKeyVerification.VerifyAsync),
     ("qualified variables and named and numeric scopes", ScopedVariableVerification.VerifyAsync),
     ("qualified function declarations and scope visibility", FunctionScopeVerification.VerifyAsync),
     ("typed variable constraints and assignment fidelity", TypedVariableVerification.VerifyAsync),
@@ -22,10 +23,12 @@ var tests = new (string Name, Func<ValueTask> Run)[]
     ("ordered dictionaries and raw hashtable keys", OrderedDictionaryVerification.VerifyAsync),
     ("pipeline selection stopping and cleanup", PipelineStopVerification.VerifyAsync),
     ("incremental pipeline lifecycle and timing", IncrementalPipelineVerification.VerifyAsync),
+    ("script function pipeline phases and parameter binding", PipelineFunctionVerification.VerifyAsync),
     ("output enumeration and stream capture", OutputCaptureVerification.VerifyAsync),
     ("public variable boundaries", PublicVariableBoundaryVerification.VerifyAsync),
     ("call operator binding and scope", CallOperatorVerification.VerifyAsync),
     ("parameter binding", ParameterBindingVerification.VerifyAsync),
+    ("splat forwarding and operand shapes", SplatForwardingVerification.VerifyAsync),
     ("parameter declaration grammar and type constraints", ParameterGrammarVerification.VerifyAsync),
     ("parenthesized expression grammar", ParenthesizedExpressionVerification.VerifyAsync),
     ("complete top-level expressions", VerifyCompleteExpressionsAsync),
@@ -2586,6 +2589,17 @@ try {
 static async ValueTask VerifyRuntimeSessionReuseAsync()
 {
     var runtime = new PowerShellWasmRuntime();
+    await runtime.ExecuteAsync("""
+function Save-Forwarded { $script:savedNamed = $args }
+function Read-Arguments($First='default', $Last='default') { "$First/$Last" }
+Save-Forwarded -Last yes
+$savedLiteral = '-Last', 'yes'
+""");
+    ExpectLines(await runtime.ExecuteAsync("""
+Read-Arguments @savedNamed
+Read-Arguments @savedLiteral
+"""), ["default/yes", "-Last/yes"]);
+
     var first = await runtime.ExecuteAsync("""
 $value = 1
 function Add-One($InputValue) {

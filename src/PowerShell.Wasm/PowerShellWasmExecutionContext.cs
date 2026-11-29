@@ -24,6 +24,34 @@ public sealed class PowerShellWasmExecutionContext
     private Exception? _currentException;
     private readonly ConditionalWeakTable<object, ErrorIdentity> _errorExceptions = new();
     private readonly ConditionalWeakTable<Exception, Dictionary<string, Dictionary<string, object?>>> _caughtDescriptors = new();
+    private readonly ConditionalWeakTable<string, string> _splatParameterNames = new();
+
+    // Native $args marks only unbound parameter-name strings with private PSObject metadata. Keep the same
+    // identity across shallow copies and separate ExecuteAsync calls without changing the value's CLR type.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/scriptparameterbindercontroller.cs#L134-L223
+    internal string MarkSplatParameter(string spelling, string name)
+    {
+        var text = new string(spelling.AsSpan());
+        _splatParameterNames.Add(text, name);
+        return text;
+    }
+
+    internal string? GetSplatParameterName(string text) => _splatParameterNames.TryGetValue(text, out var name) ? name : null;
+
+    internal string AsPlainString(string text) => GetSplatParameterName(text) is null ? text : new string(text.AsSpan());
+
+    internal object? ConvertOptimizedValue(string typeName, object? value) =>
+        CompleteStringConversion(typeName, PowerShellWasmAstExecutor.ConvertOptimizedValue(typeName, value, OutputFieldSeparator));
+
+    internal object? CompleteStringConversion(string typeName, object? value)
+    {
+        if (value is not (string or string[])) return value;
+        var type = PowerShellWasmAstExecutor.NormalizeCastTypeName(typeName);
+        if (type == "string" && value is string text) return AsPlainString(text);
+        if (type == "string[]" && value is string[] strings && strings.Any(s => s is not null && GetSplatParameterName(s) is not null))
+            return strings.Select(s => s is null ? null : AsPlainString(s)).ToArray();
+        return value;
+    }
 
     public PowerShellWasmExecutionContext(IDictionary<string, string>? environment = null, IPowerShellWasmDomHost? domHost = null)
     {
@@ -165,7 +193,7 @@ public sealed class PowerShellWasmExecutionContext
         AssertWritableVariable(target.Name);
         if (target.Name.Equals("null", StringComparison.OrdinalIgnoreCase)) return;
         if (!target.ReplacePrivate && target.Frame.OptimizedTypes.TryGetValue(target.Name, out var localType))
-            value = PowerShellWasmAstExecutor.ConvertOptimizedValue(localType, value, OutputFieldSeparator);
+            value = ConvertOptimizedValue(localType, value);
         target.Frame.Constraints.Remove(target.Name);
         target.Frame.PrivateNames.Remove(target.Name);
         StoreVariable(target, value, forcePrivate: true);
@@ -217,12 +245,12 @@ public sealed class PowerShellWasmExecutionContext
         AssertWritableVariable(name);
         if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out var localType))
         {
-            value = PowerShellWasmAstExecutor.ConvertOptimizedValue(localType, value, OutputFieldSeparator);
+            value = ConvertOptimizedValue(localType, value);
             StoreVariable(target, value);
             return value;
         }
         var constraint = new VariableConstraint(typeNames, []);
-        value = constraint.Convert(value, OutputFieldSeparator);
+        value = constraint.Convert(value, this);
         StoreVariable(target, value);
         frame.Constraints[name] = constraint;
         return value;
@@ -254,7 +282,7 @@ public sealed class PowerShellWasmExecutionContext
         if (name.Equals("null", StringComparison.OrdinalIgnoreCase)) return;
         var existed = frame.Values.ContainsKey(name);
         if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out var localType))
-            value = PowerShellWasmAstExecutor.ConvertOptimizedValue(localType, value, OutputFieldSeparator);
+            value = ConvertOptimizedValue(localType, value);
         // Parameter binding replaces the variable's options too; only a private: parameter remains private.
         frame.PrivateNames.Remove(name);
         StoreVariable(target, value, forcePrivate: true);
@@ -504,6 +532,14 @@ public sealed class PowerShellWasmExecutionContext
         ThrowForStoppingPreference(preference, GetStreamPreferenceName(streamName), value);
     }
 
+    internal ValueTask WritePipelineBindingErrorAsync(string id, string type, string message, object? input, CancellationToken token) =>
+        WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input), token);
+
+    private sealed record PipelineBindingError(string Id, string Type, string Message, object? Input)
+    {
+        public override string ToString() => Message;
+    }
+
     private PowerShellWasmStreamRecord? CreateStreamRecord(string streamName, object? value, out string preference)
     {
         preference = "Continue";
@@ -544,7 +580,7 @@ public sealed class PowerShellWasmExecutionContext
             }
         }
 
-        return new PowerShellWasmStreamRecord(streamName, value);
+        return new PowerShellWasmStreamRecord(streamName, value is PipelineBindingError binding ? binding.Message : value);
     }
 
     private static void ThrowForStoppingPreference(string preference, string? preferenceName, object? value)
@@ -766,8 +802,11 @@ public sealed class PowerShellWasmExecutionContext
     {
         MarkPipelineFailed();
         var message = Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
-        var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.WriteError, message);
-        var record = CreateErrorRecord(error, "WriteErrorException", "PSWasm.WriteError", message);
+        var binding = value as PipelineBindingError;
+        var error = PowerShellWasmExceptionTypes.Create(binding is null ? PowerShellWasmExceptionTypes.WriteError
+            : "System.Management.Automation." + binding.Type, message);
+        var record = CreateErrorRecord(error, binding?.Type ?? "WriteErrorException", binding?.Id ?? "PSWasm.WriteError", message);
+        if (binding is not null) record["TargetObject"] = binding.Input;
         PushErrorRecord(record, null);
         return record;
     }
@@ -824,6 +863,15 @@ public sealed class PowerShellWasmExecutionContext
     // Behavioral guidance: PowerShell's Pipe and command processor lifecycle; this adaptation is awaited and single-threaded.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/Pipe.cs
     internal Activation CaptureActivation() => new(_frame, _outputPort, _errorObserver, _scriptCallerFrame, _pipelineStatus);
+
+    internal VariableFrame CurrentFrame => _frame;
+
+    internal IDisposable EnterFrame(VariableFrame frame)
+    {
+        var previous = _frame;
+        _frame = frame;
+        return new ActionScope(() => _frame = previous);
+    }
 
     internal IDisposable Activate(Activation activation)
     {
@@ -975,13 +1023,13 @@ public sealed class PowerShellWasmExecutionContext
         if (name.Equals("null", StringComparison.OrdinalIgnoreCase)) return value;
         if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out var localType))
         {
-            value = PowerShellWasmAstExecutor.ConvertOptimizedValue(localType, value, OutputFieldSeparator);
+            value = ConvertOptimizedValue(localType, value);
             StoreVariable(target, value, commandWrite && scope is null);
             return value;
         }
         var originalValue = value;
         if (!target.ReplacePrivate && frame.Constraints.TryGetValue(name, out var constraint))
-            value = constraint.Convert(value, OutputFieldSeparator);
+            value = constraint.Convert(value, this);
         StoreVariable(target, value, commandWrite && scope is null);
         return originalValue;
     }
@@ -1071,10 +1119,10 @@ public sealed class PowerShellWasmExecutionContext
         internal static VariableConstraint ForParameter(ParameterDeclarationAst parameter) =>
             new(parameter.GetTypeNames().ToArray(), parameter.ValidateSet);
 
-        internal object? Convert(object? value, string separator)
+        internal object? Convert(object? value, PowerShellWasmExecutionContext context)
         {
             foreach (var typeName in TypeNames.Reverse())
-                value = PowerShellWasmAstExecutor.ConvertConstrainedValue(typeName, value, separator);
+                value = context.CompleteStringConversion(typeName, PowerShellWasmAstExecutor.ConvertConstrainedValue(typeName, value, context.OutputFieldSeparator));
             PowerShellWasmAstExecutor.ValidateConstrainedValue(ValidValues, value);
             return value;
         }

@@ -41,6 +41,8 @@ internal static class PowerShellWasmExceptionTypes
         [MethodInvocation] = "System.Management.Automation.MethodException", [CommandNotFound] = Runtime,
         [PreferenceStop] = Runtime, [WriteError] = "System.SystemException",
         ["System.Management.Automation.ParameterBindingException"] = Runtime,
+        ["System.Management.Automation.ParameterBindingArgumentTransformationException"] = "System.Management.Automation.ParameterBindingException",
+        ["System.Management.Automation.ParameterBindingValidationException"] = "System.Management.Automation.ParameterBindingException",
         ["System.Management.Automation.ArgumentTransformationMetadataException"] = "System.Management.Automation.MetadataException",
         ["System.Management.Automation.MetadataException"] = Runtime,
         ["System.Management.Automation.PSArgumentException"] = "System.ArgumentException",

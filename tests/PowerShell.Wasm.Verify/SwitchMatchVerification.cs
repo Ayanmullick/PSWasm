@@ -24,6 +24,22 @@ internal static class SwitchMatchVerification
             ("regex_case_insensitive", "switch -Regex ('Cat') { '^c.t$' {'match'}; default {'miss'} }", ["match"]),
             ("regex_case_sensitive", "switch -Regex -CaseSensitive ('Cat') { '^c.t$' {'bad'}; '^C.t$' {'match'} }", ["match"]),
             ("default_multiple_exact_matches", "switch ('cat') { 'cat' {'first'}; 'CAT' {'second'}; default {'bad'} }", ["first", "second"]),
+            ("predicate_inherits_active_function_and_pipeline", """
+function Test-SwitchScope($Fruit) {
+    $bag=@{}
+    $localCount=0
+    switch (1) {
+        { $localCount++; $bag.value=$Fruit; $bag.parameter=$PSBoundParameters.Keys -join ','; $true } { 'matched' }
+    }
+    8 | ForEach-Object {
+        switch (5) {
+            { $bag.input="$($_):$(@($input).Count)"; $true } { }
+        }
+    }
+    "$($bag.value)|$($bag.parameter)|$($bag.input)|$localCount"
+}
+Test-SwitchScope -Fruit pear
+""", ["matched", "pear|Fruit|5:1|0"]),
             ("default_no_match", "switch ('cat') { 'c*' {'bad'}; default {'fallback'} }", ["fallback"]),
             ("case_before_exact", "switch -CaseSensitive -Exact ('Cat') { 'cat' {'bad'}; 'Cat' {'match'} }", ["match"]),
             ("case_before_wildcard", "switch -CaseSensitive -Wildcard ('Cat') { 'c*' {'bad'}; 'C*' {'match'} }", ["match"]),

@@ -12,6 +12,13 @@ public sealed record ScriptAst(IReadOnlyList<StatementAst> Statements, IReadOnly
         : this(Statements, [])
     {
     }
+
+    // As in the native AST, each named phase has its own statement list; Statements represents an ordinary body.
+    public ScriptAst? BeginBlock { get; init; }
+    public ScriptAst? ProcessBlock { get; init; }
+    public ScriptAst? EndBlock { get; init; }
+    public bool HasNamedBlocks => BeginBlock is not null || ProcessBlock is not null || EndBlock is not null;
+    public bool UsesCmdletBinding { get; init; }
 }
 
 public abstract record StatementAst : PowerShellWasmAst;
@@ -117,6 +124,10 @@ public sealed record ParameterDeclarationAst(
 {
     // Keep the original constructor/deconstruction and primary TypeName authoritative for AST consumers.
     public IReadOnlyList<string> AdditionalTypeNames { get; init; } = [];
+    public bool ValueFromPipeline { get; init; }
+    public bool ValueFromPipelineByPropertyName { get; init; }
+    internal bool HasParameterAttribute { get; init; }
+    internal IReadOnlyList<string?> NamedParameterSets { get; init; } = [];
     internal IEnumerable<string> GetTypeNames() => TypeName is null ? AdditionalTypeNames : AdditionalTypeNames.Prepend(TypeName);
 }
 

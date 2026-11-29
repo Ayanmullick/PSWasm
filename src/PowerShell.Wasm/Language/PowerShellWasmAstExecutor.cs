@@ -18,7 +18,7 @@ namespace PSWasm.Language;
 // Ternary reference: VisitTernaryExpression-style lazy conditional branch evaluation.
 // Null coalescing assignment reference: compound assignment evaluates the right operand only when the left value is null.
 // Browser note: this executor keeps only browser-safe command dispatch, state, expression, and pipeline behavior.
-internal sealed class PowerShellWasmAstExecutor(
+internal sealed partial class PowerShellWasmAstExecutor(
     PowerShellWasmExecutionContext executionContext,
     IReadOnlyDictionary<string, IPowerShellWasmCommand> commands)
 {
@@ -26,6 +26,15 @@ internal sealed class PowerShellWasmAstExecutor(
 
     public async ValueTask ExecuteAsync(ScriptAst script, CancellationToken cancellationToken)
     {
+        if (script.HasNamedBlocks)
+        {
+            var function = new PowerShellWasmScriptFunction(".", script.Parameters, script with { Parameters = [] });
+            var processor = CreateFunctionProcessor(function, new Dictionary<string, object?>(), [], hasInput: false, dotSource: true);
+            if (processor.Preparation is { } prepare) await prepare(cancellationToken);
+            await processor.BeginAsync(cancellationToken);
+            await processor.CompleteAsync(cancellationToken);
+            return;
+        }
         try
         {
             await ExecuteScriptAsync(script, cancellationToken);
@@ -296,18 +305,17 @@ internal sealed class PowerShellWasmAstExecutor(
             {
                 foreach (var clause in statement.Clauses)
                 {
-                    if (!SwitchMatches(
-                        input,
-                        await EvaluateExpressionAsync(clause.Pattern, cancellationToken),
-                        statement.MatchMode,
-                        statement.CaseSensitive))
-                    {
-                        continue;
-                    }
-
-                    matched = true;
                     try
                     {
+                        var pattern = await EvaluateExpressionAsync(clause.Pattern, cancellationToken);
+                        // PSSwitchClauseEvalBinder invokes script-block conditions in a child scope with the input item in $_.
+                        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs
+                        var applies = pattern is PowerShellWasmScriptBlock predicate
+                            ? ToBoolean(ToCapturedExpressionValue(await predicate.InvokeCallbackAsync(input, null, null,
+                                PowerShellWasmScriptBlockInvocation.SwitchPredicate, cancellationToken)))
+                            : SwitchMatches(input, pattern, statement.MatchMode, statement.CaseSensitive);
+                        if (!applies) continue;
+                        matched = true;
                         await ExecuteScriptAsync(clause.Body, cancellationToken);
                     }
                     catch (LoopContinueFlowException)
@@ -719,6 +727,7 @@ internal sealed class PowerShellWasmAstExecutor(
             foreach (var prepared in preparedStages)
                 stages.Add(new PipelineStage(executionContext, caller, prepared, stages.Count > 0));
             for (var index = 0; index < stages.Count - 1; index++) stages[index].Next = stages[index + 1];
+            foreach (var stage in stages) await stage.PrepareAsync(cancellationToken);
             // Begin is lazy: an upstream Begin record starts its consumer before control returns to the producer.
             // Native Select-Object stops upstream stages, then completes only the stages after the requester.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/pipeline.cs#L606-L658
@@ -763,6 +772,7 @@ internal sealed class PowerShellWasmAstExecutor(
             var caller = executionContext.CaptureActivation();
             var prepared = await PrepareCommandAsync(commandAst, cancellationToken);
             using var stage = new PipelineStage(executionContext, caller, prepared, pipelineInput.Count > 0);
+            await stage.PrepareAsync(cancellationToken);
             await stage.BeginAsync(cancellationToken);
             foreach (var record in pipelineInput) await stage.ProcessAsync(record, cancellationToken);
             await stage.CompleteAsync(cancellationToken);
@@ -791,12 +801,16 @@ internal sealed class PowerShellWasmAstExecutor(
         // Preserve expression evaluation order while interpreting adjacent values using browser-safe parameter metadata.
         var entries = commandAst.Arguments.Cast<PowerShellWasmAst>().Concat(commandAst.Parameters)
             .OrderBy(entry => entry is CommandArgumentAst argument ? argument.SourceOrder : ((CommandParameterAst)entry).SourceOrder);
-        var evaluatedEntries = new List<(PowerShellWasmAst Entry, object? Value)>();
+        var evaluatedEntries = new List<EvaluatedCommandArgument>();
         foreach (var entry in entries)
         {
             var expression = entry is CommandArgumentAst argument ? argument.Value : ((CommandParameterAst)entry).Value;
             var value = expression is null ? true : await EvaluateExpressionAsync(expression, cancellationToken);
-            evaluatedEntries.Add((entry, PowerShellWasmOutput.AsCommandArgument(value)));
+            value = PowerShellWasmOutput.AsCommandArgument(value);
+            evaluatedEntries.Add(entry is CommandParameterAst parameter
+                ? new(value, parameter.Name, HasValue: expression is not null, IsInline: parameter.IsInlineValue,
+                    UsesSwitchSyntax: parameter.SourceOrder >= 0)
+                : new(value, IsSplat: ((CommandArgumentAst)entry).IsSplat));
         }
 
         var commandName = commandAst.Name;
@@ -807,7 +821,7 @@ internal sealed class PowerShellWasmAstExecutor(
             // Behavioral guidance: PipelineOps.AddCommand resolves an evaluated invocation target before binding.
             // https://github.com/PowerShell/PowerShell/blob/v7.5.2/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L94-L187
             // Browser scope: only scriptblocks and registered commands/functions; never files or native executables.
-            if (evaluatedEntries.Count == 0 || evaluatedEntries[0].Entry is not CommandArgumentAst { IsSplat: false })
+            if (evaluatedEntries.Count == 0 || evaluatedEntries[0] is not { Name: null, IsSplat: false })
             {
                 throw new InvalidOperationException("The call operator requires a script block or registered command name.");
             }
@@ -828,32 +842,39 @@ internal sealed class PowerShellWasmAstExecutor(
         executionContext.TryGetFunction(commandName, out var function);
         commands.TryGetValue(commandName, out var command);
         var declarations = scriptBlock?.Parameters ?? function?.Parameters;
+        if (evaluatedEntries.Any(entry => entry.IsSplat))
+            evaluatedEntries = ExpandSplatArguments(evaluatedEntries);
 
         // PowerShell evaluates argument expressions before binding, including calls that fail to bind.
         // Collect explicit names first so they override the same name in every splat, regardless of source order.
-        foreach (var (entry, _) in evaluatedEntries)
+        foreach (var entry in evaluatedEntries)
         {
-            if (entry is not CommandParameterAst parameter) continue;
-            var declared = ResolveParameter(declarations, parameter.Name);
-            var name = declared?.Name ?? parameter.Name;
+            if (entry.Name is null) continue;
+            var declared = ResolveParameter(declarations, entry.Name);
+            var name = declared?.Name ?? entry.Name;
             if (declarations is not null && declared is null && !IsCommonParameter(name)) continue;
             if (!explicitNames.Add(name)) throw new InvalidOperationException($"Parameter '-{name}' was specified more than once.");
         }
 
-        foreach (var (entry, evaluatedValue) in evaluatedEntries)
+        for (var index = 0; index < evaluatedEntries.Count; index++)
         {
-            if (entry is CommandArgumentAst argument)
+            var entry = evaluatedEntries[index];
+            if (entry.Name is null)
             {
-                var value = evaluatedValue;
-                if (argument.IsSplat && TryAsDictionary(value, out var dictionary))
+                var value = entry.Value;
+                if (entry.IsSplat)
                 {
-                    foreach (var item in dictionary)
+                    // The expansion pass leaves only dictionary splats for named binding.
+                    foreach (var item in GetSplatParameters(value!))
                     {
-                        var declaration = ResolveParameter(declarations, item.Key);
-                        var name = declaration?.Name ?? item.Key;
+                        if (string.IsNullOrEmpty(item.Key)) throw new InvalidOperationException("A splatted parameter name cannot be empty.");
+                        var keyName = GetSplatBindingName(item.Key);
+                        var declaration = ResolveParameter(declarations, keyName);
+                        var name = declaration?.Name ?? keyName;
                         if (declarations is not null && declaration is null && !IsCommonParameter(name))
                         {
-                            unknownSplatArguments.Add(new UnboundCommandArgument("-" + item.Key + ":"));
+                            var marker = executionContext.MarkSplatParameter(GetSplatParameterText(item.Key), item.Key);
+                            unknownSplatArguments.Add(new UnboundCommandArgument(marker));
                             unknownSplatArguments.Add(new UnboundCommandArgument(PowerShellWasmOutput.AsCommandArgument(item.Value)));
                             continue;
                         }
@@ -863,10 +884,6 @@ internal sealed class PowerShellWasmAstExecutor(
                         parameters[name] = PowerShellWasmOutput.AsCommandArgument(item.Value);
                     }
                 }
-                else if (argument.IsSplat)
-                {
-                    AddSplat(parameters, arguments, value);
-                }
                 else
                 {
                     arguments.Add(value);
@@ -875,27 +892,32 @@ internal sealed class PowerShellWasmAstExecutor(
                 continue;
             }
 
-            var parameter = (CommandParameterAst)entry;
-            var declared = ResolveParameter(declarations, parameter.Name);
-            var canonicalName = declared?.Name ?? parameter.Name;
-            var parameterValue = evaluatedValue;
+            var declared = ResolveParameter(declarations, entry.Name);
+            var canonicalName = declared?.Name ?? entry.Name;
+            if (!entry.HasValue && index + 1 < evaluatedEntries.Count && evaluatedEntries[index + 1] is { Name: null, IsSplat: false } next)
+            {
+                entry = entry with { HasValue = true, Value = next.Value };
+                index++;
+            }
+            var parameterValue = entry.Value;
             if (declarations is not null && declared is null && !IsCommonParameter(canonicalName))
             {
-                arguments.Add(new UnboundCommandArgument("-" + parameter.Name + (parameter.IsInlineValue ? ":" : string.Empty)));
-                if (parameter.Value is not null) arguments.Add(new UnboundCommandArgument(parameterValue));
+                var marker = entry.ForwardedText ?? executionContext.MarkSplatParameter("-" + entry.Name + (entry.IsInline ? ":" : ""), entry.Name);
+                arguments.Add(new UnboundCommandArgument(marker));
+                if (entry.HasValue) arguments.Add(new UnboundCommandArgument(parameterValue));
                 continue;
             }
 
             var isSwitch = declared is not null ? IsSwitchParameter(declared)
                 : IsCommonSwitch(canonicalName) || command?.SwitchParameters.Contains(canonicalName, StringComparer.OrdinalIgnoreCase) == true;
-            if (isSwitch && !parameter.IsInlineValue && parameter.SourceOrder >= 0)
+            if (isSwitch && !entry.IsInline && entry.UsesSwitchSyntax)
             {
                 parameters[canonicalName] = true;
-                if (parameter.Value is not null) arguments.Add(parameterValue);
+                if (entry.HasValue) arguments.Add(parameterValue);
             }
             else
             {
-                if (declared is not null && !isSwitch && parameter.Value is null)
+                if (declared is not null && !isSwitch && !entry.HasValue)
                 {
                     throw new InvalidOperationException($"Missing argument for parameter '-{canonicalName}'.");
                 }
@@ -908,15 +930,13 @@ internal sealed class PowerShellWasmAstExecutor(
         var commonParameters = PowerShellWasmCommonParameters.From(parameters);
         if (scriptBlock is not null)
         {
-            return new(commonParameters, hasInput => CreateScriptProcessor(hasInput,
-                (input, token) => scriptBlock.InvokeCommandAsync(
-                    new PowerShellWasmCommandContext(executionContext, parameters, arguments, input), token, dotSource)));
+            var invocation = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
+            return new(commonParameters, hasInput => scriptBlock.CreateCommandProcessor(invocation, hasInput, dotSource));
         }
 
         if (function is not null)
         {
-            return new(commonParameters, hasInput => CreateScriptProcessor(hasInput,
-                (input, token) => ExecuteScriptFunctionAsync(function, parameters, arguments, input, token, dotSource)));
+            return new(commonParameters, hasInput => CreateFunctionProcessor(function, parameters, arguments, hasInput, dotSource));
         }
 
         if (command is null)
@@ -928,10 +948,36 @@ internal sealed class PowerShellWasmAstExecutor(
         var context = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
         return new(commonParameters, hasInput => command is IPowerShellWasmPipelineCommand incremental
             ? incremental.CreateProcessor(context, hasInput)
-            : CreateScriptProcessor(hasInput, (input, token) => InvokeLegacyCommandAsync(command, context.WithPipelineInput(input), token)));
+            : CreateBufferedProcessor(hasInput, (input, token) => InvokeLegacyCommandAsync(command, context.WithPipelineInput(input), token)));
     }
 
     private sealed record UnboundCommandArgument(object? Value);
+
+    private readonly record struct EvaluatedCommandArgument(object? Value, string? Name = null, bool HasValue = false,
+        bool IsInline = false, bool IsSplat = false, bool UsesSwitchSyntax = true, string? ForwardedText = null);
+
+    // PipelineOps.SplatEnumerableElement restores only marked parameter tokens. Their following value is a
+    // separate argument, even when the original text in $args ended in a colon.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L343-L413
+    private List<EvaluatedCommandArgument> ExpandSplatArguments(List<EvaluatedCommandArgument> entries)
+    {
+        var expanded = new List<EvaluatedCommandArgument>(entries.Count);
+        foreach (var entry in entries)
+        {
+            if (!entry.IsSplat || IsSplatDictionary(entry.Value))
+            {
+                expanded.Add(entry);
+                continue;
+            }
+            foreach (var item in EnumerateSplatArguments(entry.Value))
+            {
+                expanded.Add(item is string text && executionContext.GetSplatParameterName(text) is { } name
+                    ? new(true, GetSplatBindingName(name), ForwardedText: text)
+                    : new(PowerShellWasmOutput.AsCommandArgument(item)));
+            }
+        }
+        return expanded;
+    }
 
     private static bool IsSwitchParameter(ParameterDeclarationAst parameter) =>
         parameter.TypeName is not null && NormalizeCastTypeName(parameter.TypeName) == "switch";
@@ -984,7 +1030,7 @@ internal sealed class PowerShellWasmAstExecutor(
         pending?.Throw();
     }
 
-    private static IPowerShellWasmPipelineProcessor CreateScriptProcessor(
+    private static IPowerShellWasmPipelineProcessor CreateBufferedProcessor(
         bool hasInput, Func<IReadOnlyList<object?>, CancellationToken, ValueTask> invoke)
     {
         var input = new List<object?>();
@@ -1000,8 +1046,10 @@ internal sealed class PowerShellWasmAstExecutor(
     private sealed class DelegateProcessor(
         Func<CancellationToken, ValueTask> begin,
         Func<object?, CancellationToken, ValueTask>? process = null,
-        Func<CancellationToken, ValueTask>? complete = null) : IPowerShellWasmPipelineProcessor
+        Func<CancellationToken, ValueTask>? complete = null,
+        Func<CancellationToken, ValueTask>? prepare = null) : IPowerShellWasmPipelineProcessor
     {
+        public Func<CancellationToken, ValueTask>? Preparation => prepare;
         public ValueTask BeginAsync(CancellationToken token) => begin(token);
         public ValueTask ProcessAsync(object? record, CancellationToken token) => process?.Invoke(record, token) ?? ValueTask.CompletedTask;
         public ValueTask CompleteAsync(CancellationToken token) => complete?.Invoke(token) ?? ValueTask.CompletedTask;
@@ -1030,6 +1078,9 @@ internal sealed class PowerShellWasmAstExecutor(
             _processor = prepared.CreateProcessor(hasInput);
             _captures = _common.CreateInvocation(context);
         }
+
+        internal ValueTask PrepareAsync(CancellationToken token) =>
+            _processor.Preparation is { } prepare ? InvokeAsync(prepare, token) : ValueTask.CompletedTask;
 
         internal async ValueTask BeginAsync(CancellationToken token)
         {
@@ -1083,76 +1134,137 @@ internal sealed class PowerShellWasmAstExecutor(
         public void Dispose() => _captures.Dispose();
     }
 
-    private async ValueTask ExecuteScriptFunctionAsync(
-        PowerShellWasmScriptFunction function,
-        IReadOnlyDictionary<string, object?> parameters,
-        IReadOnlyList<object?> arguments,
-        IReadOnlyList<object?> pipelineInput,
-        CancellationToken cancellationToken,
-        bool dotSource = false)
+    // A command keeps its script frame while downstream consumers run in theirs. Each clause uses
+    // the current stage's output and error routes. Native ScriptCommandProcessor.DoBegin/RunClause:
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ScriptCommandProcessor.cs#L323-L431
+    private IPowerShellWasmPipelineProcessor CreateFunctionProcessor(
+        PowerShellWasmScriptFunction function, IReadOnlyDictionary<string, object?> parameters,
+        IReadOnlyList<object?> arguments, bool hasInput, bool dotSource)
     {
-        // Dot-sourcing shares ordinary variables and functions but saves/restores invocation automatic variables.
-        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ScriptCommandProcessor.cs#L625-L659
-        using var dotAutomatics = dotSource ? executionContext.WithTemporaryVariables(
-            new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["_"] = executionContext.GetRawVariable("_"), ["PSItem"] = executionContext.GetRawVariable("PSItem"),
-                ["args"] = executionContext.GetRawVariable("args"), ["input"] = executionContext.GetRawVariable("input"),
-                ["PSBoundParameters"] = executionContext.GetRawVariable("PSBoundParameters")
-            }) : null;
-        // Defaults execute in the same scope as the body, before invocation automatic variables receive their final values.
-        // A temporary caller overlay would misresolve local:/numeric scopes and lose mutations to earlier parameters.
-        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ScriptCommandProcessor.cs#L331-L338
-        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/scriptparameterbindercontroller.cs#L77-L102
-        using var functionScope = dotSource ? null : executionContext.WithScriptScope(
-            new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase), function.LocalTypes);
-        var locals = await CreateParameterLocalsAsync(
-            function.Parameters,
-            parameters,
-            arguments,
-            null,
-            bindInputToFirstParameter: false,
-            new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["input"] = pipelineInput.ToArray().GetEnumerator()
-            },
-            cancellationToken, (parameter, value) =>
-                executionContext.SetParameterVariable(parameter, value,
-                    retainConstraint: !dotSource && !PowerShellWasmExecutionContext.IsRootScopedParameter(parameter.Name)));
+        var body = function.Body;
+        var end = body.HasNamedBlocks ? body.EndBlock : body;
+        var input = new ArrayList();
+        PowerShellWasmExecutionContext.VariableFrame? frame = null;
+        PipelineParameterBinding? binding = null;
 
-        foreach (var name in new[] { "args", "input", "PSBoundParameters" }) executionContext.SetVariable(name, locals[name]);
-        try
+        async ValueTask InitializeAsync(CancellationToken token)
         {
-            await ExecuteScriptAsync(function.Body, cancellationToken);
+            if (frame is not null) return;
+            // Dot-sourcing preserves caller variables and functions while isolating invocation automatics.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ScriptCommandProcessor.cs#L625-L659
+            using var scope = dotSource ? executionContext.WithTemporaryVariables(
+                new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["_"] = executionContext.GetRawVariable("_"), ["args"] = executionContext.GetRawVariable("args"),
+                    ["input"] = executionContext.GetRawVariable("input"), ["PSBoundParameters"] = executionContext.GetRawVariable("PSBoundParameters")
+                }) : executionContext.WithScriptScope(new Dictionary<string, object?>(), function.LocalTypes);
+            // Defaults and parameter conversions run in the persistent invocation scope before automatic variables are set.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/scriptparameterbindercontroller.cs#L77-L102
+            var locals = await CreateParameterLocalsAsync(function.Parameters, parameters, arguments, null,
+                bindInputToFirstParameter: false, variables: null, token, (parameter, value) =>
+                    executionContext.SetParameterVariable(parameter, value,
+                        retainConstraint: !dotSource && !PowerShellWasmExecutionContext.IsRootScopedParameter(parameter.Name)));
+            executionContext.SetVariable("args", locals["args"]);
+            executionContext.SetVariable("PSBoundParameters", locals["PSBoundParameters"]);
+            binding = CreatePipelineParameterBinding(function, locals);
+            frame = executionContext.CurrentFrame;
         }
-        catch (ReturnFlowException)
+
+        async ValueTask RunClauseAsync(ScriptAst clause, bool isEnd, CancellationToken token)
         {
+            // Simple functions consume an enumerator. Advanced functions expose a reusable list in begin/process
+            // and an array in end, matching the compiled script cmdlet's DoProcessRecord/DoEndProcessing.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/CompiledScriptBlock.cs#L2217-L2282
+            object clauseInput = body.UsesCmdletBinding ? (isEnd ? input.ToArray() : input) : input.GetEnumerator();
+            executionContext.SetVariable("input", clauseInput);
+            try { await ExecuteScriptAsync(clause, token); }
+            catch (ReturnFlowException) { } // Return exits only the active clause.
         }
+
+        async ValueTask BeginAsync(CancellationToken token)
+        {
+            if (body.BeginBlock is null) return;
+            await InitializeAsync(token);
+            using var active = executionContext.EnterFrame(frame!);
+            await RunClauseAsync(body.BeginBlock, isEnd: false, token);
+        }
+
+        async ValueTask ProcessAsync(object? record, CancellationToken token)
+        {
+            var value = PowerShellWasmPipelineValue.Unwrap(record);
+            if (body.ProcessBlock is null && binding is null)
+            {
+                if (end is not null) input.Add(value);
+                return;
+            }
+            await InitializeAsync(token);
+            using var active = executionContext.EnterFrame(frame!);
+            var variables = PowerShellWasmPipelineValue.GetVariables(record);
+            using var recordScope = variables.Count == 0 ? null : executionContext.WithTemporaryVariables(variables);
+            if (binding is not null && !await BindPipelineRecordAsync(binding, value, token)) return;
+            input.Add(value);
+            if (body.ProcessBlock is null) return;
+            executionContext.SetVariable("_", value);
+            await RunClauseAsync(body.ProcessBlock, isEnd: false, token);
+            input.Clear();
+        }
+
+        async ValueTask CompleteAsync(CancellationToken token)
+        {
+            if (end is null && (hasInput || body.ProcessBlock is null)) return;
+            await InitializeAsync(token);
+            using var active = executionContext.EnterFrame(frame!);
+            if (!hasInput && body.ProcessBlock is { } process)
+            {
+                executionContext.SetVariable("_", null);
+                await RunClauseAsync(process, isEnd: false, token);
+                input.Clear();
+            }
+            if (end is not null) await RunClauseAsync(end, isEnd: true, token);
+        }
+
+        // Basic function defaults are lazy until the first executing clause. Advanced command binding finishes
+        // before upstream begin, including when the pipeline later produces zero records.
+        return new DelegateProcessor(BeginAsync, ProcessAsync, CompleteAsync, body.UsesCmdletBinding ? InitializeAsync : null);
     }
 
-    private static void AddSplat(Dictionary<string, object?> parameters, List<object?> arguments, object? value)
+    // PipelineOps.Splat enumerates the original entries before binding. Raw keys with the same spelling may coexist.
+    // PSWasm represents custom-object properties with a dictionary internally, but splats the object as a scalar.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L343-L398
+    private static bool IsSplatDictionary(object? value) =>
+        value is not PowerShellWasmCustomObject &&
+        value is IDictionary or IReadOnlyDictionary<string, object?> or IDictionary<string, object?>;
+
+    // Registered host commands may supply managed string-keyed maps implementing only a generic dictionary interface.
+    private static IEnumerable<KeyValuePair<string, object?>> GetSplatParameters(object value) =>
+        value is IDictionary dictionary ? EnumerateEntries(dictionary) : (IEnumerable<KeyValuePair<string, object?>>)value;
+
+    private static IEnumerable<KeyValuePair<string, object?>> EnumerateEntries(IDictionary dictionary)
     {
-        if (TryAsDictionary(value, out var hashtable))
+        foreach (DictionaryEntry entry in dictionary)
+            yield return new(entry.Key.ToString() ?? string.Empty, entry.Value);
+    }
+
+    private static IEnumerable<object?> EnumerateSplatArguments(object? value)
+    {
+        if (value is IEnumerable enumerable and not PowerShellWasmCustomObject)
         {
-            foreach (var item in hashtable)
-            {
-                parameters[item.Key] = PowerShellWasmOutput.AsCommandArgument(item.Value);
-            }
-
-            return;
+            foreach (var item in enumerable) yield return item;
         }
+        else yield return value;
+    }
 
-        if (value is System.Collections.IEnumerable enumerable and not string)
-        {
-            foreach (var item in enumerable)
-            {
-                arguments.Add(PowerShellWasmOutput.AsCommandArgument(item));
-            }
+    // GetMatchingParameter removes one leading dash only for lookup; forwarded names retain their raw spelling.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MergedCommandParameterMetadata.cs#L445-L468
+    private static string GetSplatBindingName(string name) =>
+        name.Length > 0 && PowerShellWasmNumericLiteral.IsDash(name[0]) ? name[1..] : name;
 
-            return;
-        }
-
-        throw new InvalidOperationException("Splatting requires a hashtable or array variable.");
+    // GetParameterText preserves raw spelling in $args and inserts a missing colon before any trailing whitespace.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L417-L439
+    private static string GetSplatParameterText(string name)
+    {
+        var end = name.AsSpan().TrimEnd().Length;
+        return "-" + (end == 0 || name[end - 1] == ':' ? name : name.Insert(end, ":"));
     }
 
     private async ValueTask<object?> EvaluateExpressionAsync(ExpressionAst expression, CancellationToken cancellationToken)
@@ -1389,7 +1501,7 @@ internal sealed class PowerShellWasmAstExecutor(
             return new AssignmentTarget(inner.Read, value =>
             {
                 foreach (var type in types.AsEnumerable().Reverse())
-                    value = ConvertOptimizedValue(type, value, executionContext.OutputFieldSeparator);
+                    value = executionContext.ConvertOptimizedValue(type, value);
                 return inner.Write(value);
             });
         }
@@ -1618,8 +1730,8 @@ internal sealed class PowerShellWasmAstExecutor(
             PowerShellWasmScriptBlockInvocation invocation,
             CancellationToken cancellationToken)
         {
-            // Script callbacks see the caller's preferences, not their enclosing cmdlet's common-parameter overrides.
-            using var callerScope = invocation == PowerShellWasmScriptBlockInvocation.Collection
+            // Cmdlet callbacks use their command caller. Language constructs invoke from the active script scope.
+            using var callerScope = invocation is PowerShellWasmScriptBlockInvocation.Collection or PowerShellWasmScriptBlockInvocation.SwitchPredicate
                 ? null : executionContext.EnterScriptCaller();
             if (invocation == PowerShellWasmScriptBlockInvocation.Host)
             {
@@ -1653,7 +1765,8 @@ internal sealed class PowerShellWasmAstExecutor(
             // List action delegates also use a fresh child scope, with the item passed as an argument and inherited $_.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/scriptblock.cs#L757-L810
             var childScope = invocation is PowerShellWasmScriptBlockInvocation.CalculatedProperty
-                or PowerShellWasmScriptBlockInvocation.Delegate or PowerShellWasmScriptBlockInvocation.SplitPredicate;
+                or PowerShellWasmScriptBlockInvocation.Delegate or PowerShellWasmScriptBlockInvocation.SplitPredicate
+                or PowerShellWasmScriptBlockInvocation.SwitchPredicate;
             if (!childScope)
             {
                 foreach (var parameter in scriptBlock.Body.Parameters)
@@ -1684,9 +1797,15 @@ internal sealed class PowerShellWasmAstExecutor(
 
         async ValueTask ExecuteStatementsAsync(CancellationToken cancellationToken)
         {
+            // A callback invokes a single process or end clause. Command invocation (& or .) runs the lifecycle.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/CompiledScriptBlock.cs#L1371-L1395
+            var body = scriptBlock.Body;
+            if (body.BeginBlock is not null || (body.ProcessBlock is not null && body.EndBlock is not null))
+                throw new InvalidOperationException("The script block cannot be invoked because it contains more than one clause.");
+            var clause = body.ProcessBlock ?? body.EndBlock ?? body;
             try
             {
-                foreach (var statement in scriptBlock.Body.Statements)
+                foreach (var statement in clause.Statements)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     await ExecuteStatementWithStatusAsync(statement, [], cancellationToken);
@@ -1734,10 +1853,9 @@ internal sealed class PowerShellWasmAstExecutor(
             await ExecuteBodyAsync(input, null, variables, invocation, cancellationToken);
         }
 
-        var commandBody = new PowerShellWasmScriptFunction("&", scriptBlock.Body.Parameters, new ScriptAst(scriptBlock.Body.Statements));
+        var commandBody = new PowerShellWasmScriptFunction("&", scriptBlock.Body.Parameters, scriptBlock.Body with { Parameters = [] });
         return new PowerShellWasmScriptBlock(InvokeAsync, InvokeResultAsync, scriptBlock.Body.Parameters,
-            (context, dotSource, cancellationToken) => ExecuteScriptFunctionAsync(
-                commandBody, context.Parameters, context.Arguments, context.PipelineInput, cancellationToken, dotSource),
+            (context, hasInput, dotSource) => CreateFunctionProcessor(commandBody, context.Parameters, context.Arguments, hasInput, dotSource),
             InvokeOutputAsync, scriptBlock.SourceText);
     }
 
@@ -1930,7 +2048,7 @@ internal sealed class PowerShellWasmAstExecutor(
         if (isPositional && parameter.TypeName is not null &&
             TryBindParameterWithoutCoercion(parameter.TypeName, ref value, out var uncoerced)) return uncoerced;
         foreach (var typeName in parameter.GetTypeNames().Reverse())
-            value = ConvertConstrainedValue(typeName, value, executionContext.OutputFieldSeparator);
+            value = executionContext.CompleteStringConversion(typeName, ConvertConstrainedValue(typeName, value, executionContext.OutputFieldSeparator));
         return value;
     }
 
@@ -1989,27 +2107,25 @@ internal sealed class PowerShellWasmAstExecutor(
         if (type == "bool") return hasValue ? ConvertConstrainedValue(type, value, executionContext.OutputFieldSeparator) : false;
         if (type == "string" && value is IEnumerator) return ToExpandableString(value);
         return hasValue || type is "int" or "long" or "byte" or "double" or "decimal" or "bool" or "string"
-            ? CastValue(parameter.TypeName, value) : value;
+            ? executionContext.CompleteStringConversion(type, CastValue(parameter.TypeName, value)) : value;
     }
 
     private static void ValidateParameterValue(ParameterDeclarationAst parameter, object? value)
     {
-        if (parameter.ValidateSet.Count == 0)
-        {
-            return;
-        }
+        if (GetInvalidSetValue(parameter, value) is not null)
+            throw new InvalidOperationException(
+                $"Parameter '{parameter.Name}' failed ValidateSet. Expected one of: {string.Join(", ", parameter.ValidateSet)}.");
+    }
 
+    private static string? GetInvalidSetValue(ParameterDeclarationAst parameter, object? value)
+    {
+        if (parameter.ValidateSet.Count == 0) return null;
         foreach (var item in Enumerate(value))
         {
             var text = ToInvariantString(item);
-            if (parameter.ValidateSet.Any(candidate => candidate.Equals(text, StringComparison.OrdinalIgnoreCase)))
-            {
-                continue;
-            }
-
-            throw new InvalidOperationException(
-                $"Parameter '{parameter.Name}' failed ValidateSet. Expected one of: {string.Join(", ", parameter.ValidateSet)}.");
+            if (!parameter.ValidateSet.Contains(text, StringComparer.OrdinalIgnoreCase)) return text;
         }
+        return null;
     }
 
     // Default-value expressions have a return target and output pipe separate from the function body.
@@ -2039,8 +2155,9 @@ internal sealed class PowerShellWasmAstExecutor(
     private async ValueTask<object?> EvaluateCastAsync(CastExpressionAst cast, CancellationToken cancellationToken)
     {
         var value = await EvaluateExpressionAsync(cast.Operand, cancellationToken);
-        if (NormalizeCastTypeName(cast.TypeName) == "string" && value is IEnumerator) return ToExpandableString(value);
-        return CastValue(cast.TypeName, value);
+        var type = NormalizeCastTypeName(cast.TypeName);
+        if (type == "string" && value is IEnumerator) return ToExpandableString(value);
+        return executionContext.CompleteStringConversion(type, CastValue(cast.TypeName, value));
     }
 
     private static object? CastValue(string typeName, object? value)
@@ -2464,7 +2581,8 @@ internal sealed class PowerShellWasmAstExecutor(
         else
         {
             var target = await EvaluateExpressionAsync(invocation.Target, cancellationToken);
-            return InvokeMethodTarget(target, await EvaluateMethodArgumentsAsync(invocation.Arguments, cancellationToken));
+            var result = InvokeMethodTarget(target, await EvaluateMethodArgumentsAsync(invocation.Arguments, cancellationToken));
+            return result is string text ? executionContext.AsPlainString(text) : result;
         }
 
         // Arguments and computed names run once, including an unhandled intrinsic overload.
@@ -2476,7 +2594,7 @@ internal sealed class PowerShellWasmAstExecutor(
             if (intrinsic.Handled) return intrinsic.Value;
         }
 
-        return InvokeInstanceMethod(receiver, memberName, arguments);
+        return InvokeInstanceMethod(receiver is string textReceiver ? executionContext.AsPlainString(textReceiver) : receiver, memberName, arguments);
     }
 
     private static object? InvokeInstanceMethod(object? receiver, string memberName, IReadOnlyList<object?> arguments)
@@ -2867,7 +2985,9 @@ internal sealed class PowerShellWasmAstExecutor(
         object? Read(object? key)
         {
             key = PowerShellWasmOutput.AsNull(key);
-            if (key is null) return null;
+            // A null key is an invalid lookup. Native slicing filters that failed lookup independently
+            // of valid keys whose stored value is null and keys absent from the dictionary.
+            if (key is null) return PowerShellWasmOutput.NoOutput;
             if (stringKeys) key = ToInvariantString(key);
             if (!keyOnly && dictionary is OrderedDictionary ordered && key is int position)
             {
@@ -2895,7 +3015,7 @@ internal sealed class PowerShellWasmAstExecutor(
             PowerShellWasmUnaryOperator.Minus => NumericArithmetic(0, value, PowerShellWasmBinaryOperator.Subtract),
             PowerShellWasmUnaryOperator.Not => !ToBoolean(value),
             PowerShellWasmUnaryOperator.BitwiseNot => BitwiseNot(value),
-            PowerShellWasmUnaryOperator.Join => Join(value, string.Empty),
+            PowerShellWasmUnaryOperator.Join => executionContext.AsPlainString(Join(value, string.Empty)),
             PowerShellWasmUnaryOperator.Split or PowerShellWasmUnaryOperator.CaseSensitiveSplit => SplitWhitespace(value),
             _ => value ?? string.Empty
         };
@@ -2926,7 +3046,9 @@ internal sealed class PowerShellWasmAstExecutor(
 
         if (binary.Operator is PowerShellWasmBinaryOperator.TypeIs or PowerShellWasmBinaryOperator.TypeIsNot or PowerShellWasmBinaryOperator.TypeAs)
         {
-            return ApplyTypeOperator(left, binary.Operator, GetTypeOperatorName(binary.Right));
+            var type = GetTypeOperatorName(binary.Right);
+            var result = ApplyTypeOperator(left, binary.Operator, type);
+            return binary.Operator == PowerShellWasmBinaryOperator.TypeAs ? executionContext.CompleteStringConversion(type, result) : result;
         }
 
         var right = await EvaluateExpressionAsync(binary.Right, cancellationToken);
@@ -3024,8 +3146,9 @@ internal sealed class PowerShellWasmAstExecutor(
             _ => false
         };
 
-    private object? ApplyBinaryOperator(object? left, PowerShellWasmBinaryOperator op, object? right) =>
-        op switch
+    private object? ApplyBinaryOperator(object? left, PowerShellWasmBinaryOperator op, object? right)
+    {
+        object? result = op switch
         {
             PowerShellWasmBinaryOperator.Add => Add(left, right),
             PowerShellWasmBinaryOperator.Subtract => NumericArithmetic(left, right, op),
@@ -3074,6 +3197,8 @@ internal sealed class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.CaseSensitiveNotIn => !Contains(right, left, caseSensitive: true),
             _ => left
         };
+        return result is string text ? executionContext.AsPlainString(text) : result;
+    }
 
     private static object? ApplyTypeOperator(object? left, PowerShellWasmBinaryOperator op, string typeName) =>
         op switch
@@ -3985,37 +4110,6 @@ internal sealed class PowerShellWasmAstExecutor(
         return false;
     }
 
-    private static bool TryAsDictionary(object? target, out Dictionary<string, object?> dictionary)
-    {
-        dictionary = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-        switch (target)
-        {
-            case IReadOnlyDictionary<string, object?> readOnlyDictionary:
-                foreach (var item in readOnlyDictionary)
-                {
-                    dictionary[item.Key] = item.Value;
-                }
-
-                return true;
-            case IDictionary<string, object?> genericDictionary:
-                foreach (var item in genericDictionary)
-                {
-                    dictionary[item.Key] = item.Value;
-                }
-
-                return true;
-            case System.Collections.IDictionary legacyDictionary:
-                foreach (System.Collections.DictionaryEntry entry in legacyDictionary)
-                {
-                    dictionary[ToInvariantString(entry.Key)] = entry.Value;
-                }
-
-                return true;
-            default:
-                return false;
-        }
-    }
-
     private static void SetMemberValue(object? target, string memberName, object? value)
     {
         if (TrySetDictionaryValue(target, memberName, value))
@@ -4242,6 +4336,10 @@ internal sealed class PowerShellWasmAstExecutor(
 
     private static string ToInvariantString(object? value) => value switch
     {
+        // PSObject.ToStringEmptyBaseObject formats the direct properties when converting a custom record to text.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshObject.cs#L1155-L1187
+        PowerShellWasmCustomObject record => record.Count == 0 ? string.Empty : "@{" + string.Join("; ",
+            record.Select(p => p.Key + "=" + (p.Value is PowerShellWasmCustomObject ? string.Empty : ToInvariantString(p.Value)))) + "}",
         double number => number.ToString("G15", CultureInfo.InvariantCulture),
         float number => number.ToString("G7", CultureInfo.InvariantCulture),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty

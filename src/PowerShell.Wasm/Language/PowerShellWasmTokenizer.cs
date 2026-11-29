@@ -409,6 +409,8 @@ public static class PowerShellWasmTokenizer
                 }
                 if (current == '`' && expandable && position < script.Length)
                 {
+                    // A raw '$' followed by an escape cannot start interpolation, even when the escape decodes to '('.
+                    if (position >= 2 && script[position - 2] == '$') (literalDollarOffsets ??= []).Add(value.Length - 1);
                     var escaped = ReadEscape(script, ref position);
                     (variableBoundaryOffsets ??= []).Add(value.Length);
                     if (escaped == "$") (literalDollarOffsets ??= []).Add(value.Length);
@@ -755,6 +757,7 @@ public static class PowerShellWasmTokenizer
             }
             else if (current == '`' && index + 1 < text.Length)
             {
+                if (index > 0 && text[index - 1] == '$') (escapedDollars ??= []).Add(value.Length - 1);
                 index++;
                 var escaped = ReadEscape(text, ref index);
                 index--;

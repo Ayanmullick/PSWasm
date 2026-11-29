@@ -280,6 +280,9 @@ $View = [pscustomobject]@{Label='Selected values'; Items=$Selected}
 "$($Summary.Status): $($View.Label) = $($View.Items -join ',')"
 "Singleton slice count: $($Summary.Values[@(1)].Count)"
 "First character: $First ($($First.GetType().Name))"
+$Headers = @{ 'Content-Type' = 'text/plain'; Accept = 'text/html' }
+$Requested = 'Accept', $null, 'Content-Type'
+"Headers: $($Headers[$Requested] -join ', ')"
   </script>
           </article>
           <article class="example" id="ordered-dictionaries">
@@ -430,7 +433,7 @@ switch -Regex ('browser-42') {
       </details>
 
       <details id="functions-and-preferences">
-        <summary><strong>Functions and preferences</strong><span class="summary-hint">Splatting, stream preferences, and common parameters</span></summary>
+        <summary><strong>Functions and preferences</strong><span class="summary-hint">Pipeline functions, splatting, and stream preferences</span></summary>
         <div class="group-content">
           <p class="example-note">Warnings and captured errors here are intentional; some messages are suppressed by the example itself.</p>
           <article class="example">
@@ -453,6 +456,26 @@ function Forward-Args {
     Show-Splat @args
 }
 Forward-Args 'args' 5
+Forward-Args -Value 6 -Name 'forwarded'  # forwarded=6
+Forward-Args '-Value' 6                  # -Value=6
+  </script>
+          </article>
+          <article class="example" id="pipeline-functions">
+            <h3>Process readings from the pipeline</h3>
+            <p class="example-note">Each record supplies its Value property. The function prints each reading as it arrives and the total after the last record.</p>
+            <script type="pwsh">
+function Measure-Reading {
+    param([Parameter(ValueFromPipelineByPropertyName)][int]$Value)
+
+    begin { $total = 0 }
+    process {
+        $total += $Value
+        "Reading $Value"
+    }
+    end { "Total $total" }
+}
+
+[pscustomobject]@{ Value = 3 }, [pscustomobject]@{ Value = 5 } | Measure-Reading
   </script>
           </article>
           <article class="example">

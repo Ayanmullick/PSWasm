@@ -2,26 +2,26 @@ using PSWasm.Language;
 
 namespace PSWasm;
 
-internal enum PowerShellWasmScriptBlockInvocation { Host, Pipeline, PipelineBeginEnd, Collection, CalculatedProperty, Delegate, SplitPredicate }
+internal enum PowerShellWasmScriptBlockInvocation { Host, Pipeline, PipelineBeginEnd, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate }
 
 public sealed class PowerShellWasmScriptBlock
 {
     private readonly Func<object?, IReadOnlyList<object?>?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask<IReadOnlyList<object?>>> _invoke;
     private readonly Func<object?, IReadOnlyList<object?>?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask<PowerShellWasmResult>> _invokeResult;
-    private readonly Func<PowerShellWasmCommandContext, bool, CancellationToken, ValueTask> _invokeCommand;
+    private readonly Func<PowerShellWasmCommandContext, bool, bool, IPowerShellWasmPipelineProcessor> _createCommandProcessor;
     private readonly Func<object?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask> _invokeOutput;
 
     internal PowerShellWasmScriptBlock(
         Func<object?, IReadOnlyList<object?>?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask<IReadOnlyList<object?>>> invoke,
         Func<object?, IReadOnlyList<object?>?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask<PowerShellWasmResult>> invokeResult,
         IReadOnlyList<ParameterDeclarationAst> parameters,
-        Func<PowerShellWasmCommandContext, bool, CancellationToken, ValueTask> invokeCommand,
+        Func<PowerShellWasmCommandContext, bool, bool, IPowerShellWasmPipelineProcessor> createCommandProcessor,
         Func<object?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask> invokeOutput,
         string? sourceText = null)
     {
         _invoke = invoke;
         _invokeResult = invokeResult;
-        _invokeCommand = invokeCommand;
+        _createCommandProcessor = createCommandProcessor;
         _invokeOutput = invokeOutput;
         Parameters = parameters;
         SourceText = sourceText;
@@ -34,8 +34,8 @@ public sealed class PowerShellWasmScriptBlock
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/scriptblock.cs
     public override string ToString() => SourceText ?? string.Empty;
 
-    internal ValueTask InvokeCommandAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken,
-        bool dotSource = false) => _invokeCommand(context, dotSource, cancellationToken);
+    internal IPowerShellWasmPipelineProcessor CreateCommandProcessor(PowerShellWasmCommandContext context,
+        bool hasPipelineInput, bool dotSource) => _createCommandProcessor(context, hasPipelineInput, dotSource);
 
     internal ValueTask InvokeOutputAsync(
         object? input, IReadOnlyDictionary<string, object?>? variables, CancellationToken cancellationToken,

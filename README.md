@@ -65,7 +65,7 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 ## Supported Scope
 
-The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, splatting, pipelines, stream output, and a limited set of .NET helpers. Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
+The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, [splatting and argument forwarding](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#splatting), pipelines, stream output, and a limited set of .NET helpers. Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
 
 Single-quoted strings stay literal; double-quoted strings expand variables and subexpressions. See [strings and command arguments](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#expandable-strings) for quoting, escapes, and argument boundaries.
 
@@ -83,7 +83,9 @@ Use `&` to invoke a script block or a registered command/function by name, or `.
 
 Function parameters support multiline types and attributes, aliases, defaults, and ordered type constraints. See [parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations) for binding and syntax rules.
 
-Use `[ordered]@{...}` when dictionary insertion order matters; ordinary hashtables have no guaranteed enumeration order. See [hashtables and ordered dictionaries](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#hashtables) for statement-valued entries, typed keys, indexing, and supported methods.
+Use `begin`, `process`, and `end` to initialize a function, handle each piped record, and emit a final result. Parameters can bind the whole record or one of its properties. See the [pipeline function example](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#pipeline-functions).
+
+Use `[ordered]@{...}` when dictionary insertion order matters. Ordinary hashtables have no guaranteed enumeration order. Quote string keys in indexed lookups, for example `$Headers['Content-Type']`. See [hashtables and ordered dictionaries](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#hashtables) for statement-valued entries, typed keys, indexing, and supported methods.
 
 Array and string indexing supports negative positions and slices. See [indexing and slices](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#indexing-and-slices) for result shape, missing values, and character results. Use `${item}?.Name` or `${items}?[0]` for [null-conditional access](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#operators), parenthesized when passed to commands. Inline block comments after member names are supported; see [comments and line continuation](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#authoring-syntax) for placement rules.
 

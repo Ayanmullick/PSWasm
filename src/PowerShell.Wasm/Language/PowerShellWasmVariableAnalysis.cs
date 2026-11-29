@@ -126,6 +126,11 @@ internal sealed class PowerShellWasmVariableAnalysis
 
     private void Script(ScriptAst script)
     {
+        // VisitScriptBlock analyzes phase statements in execution order within one command scope.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/VariableAnalysis.cs#L946-L951
+        if (script.BeginBlock is { } begin) Script(begin);
+        if (script.ProcessBlock is { } process) Script(process);
+        if (script.EndBlock is { } end) Script(end);
         foreach (var statement in script.Statements) Statement(statement);
     }
 
