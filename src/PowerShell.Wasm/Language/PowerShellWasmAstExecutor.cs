@@ -6,6 +6,7 @@ using System.Collections.Specialized;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using PSWasm.Commands;
 
 namespace PSWasm.Language;
 
@@ -429,7 +430,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             if (value is null || !executionContext.TryGetErrorException(value, out error!))
             {
                 var message = value is null ? "ScriptHalted" : FormatThrowMessage(value);
-                error = executionContext.CreateThrowException(message);
+                error = executionContext.CreateRuntimeException(message);
             }
         }
         ExceptionDispatchInfo.Capture(error).Throw();
@@ -702,6 +703,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var caller = executionContext.CaptureActivation();
         var stages = new List<PipelineStage>();
         var preparedStages = new List<PreparedCommand>();
+        var directExpressionInput = false;
         try
         {
             // Bind each stage once in the caller before any producer starts emitting records.
@@ -710,12 +712,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 PreparedCommand prepared;
                 if (element is CommandPipelineElementAst command)
                 {
-                    prepared = await PrepareCommandAsync(command.Command, cancellationToken);
+                    var soleCommand = pipeline.Elements.Count == 1 || pipeline.Elements.Count == 2 && directExpressionInput;
+                    prepared = await PrepareCommandAsync(command.Command, cancellationToken, soleCommand);
                 }
                 else if (element is ExpressionPipelineElementAst expression)
                 {
                     // Native expression input is evaluated before downstream binding/Begin; delivery starts afterward.
                     var input = await EvaluateExpressionAsync(expression.Expression, cancellationToken);
+                    directExpressionInput = !PowerShellWasmOutput.IsNoOutput(input);
                     prepared = new(PowerShellWasmCommonParameters.From(new Dictionary<string, object?>()),
                         _ => new DelegateProcessor(_ => ValueTask.CompletedTask, complete: token =>
                             executionContext.WriteExpressionOutputAsync(input, token)));
@@ -770,7 +774,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         try
         {
             var caller = executionContext.CaptureActivation();
-            var prepared = await PrepareCommandAsync(commandAst, cancellationToken);
+            var prepared = await PrepareCommandAsync(commandAst, cancellationToken, pipelineInput.Count == 0);
             using var stage = new PipelineStage(executionContext, caller, prepared, pipelineInput.Count > 0);
             await stage.PrepareAsync(cancellationToken);
             await stage.BeginAsync(cancellationToken);
@@ -788,7 +792,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         }
     }
 
-    private async ValueTask<PreparedCommand> PrepareCommandAsync(CommandAst commandAst, CancellationToken cancellationToken)
+    private async ValueTask<PreparedCommand> PrepareCommandAsync(CommandAst commandAst, CancellationToken cancellationToken, bool soleCommand)
     {
         var parameters = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         var arguments = new List<object?>();
@@ -804,6 +808,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var evaluatedEntries = new List<EvaluatedCommandArgument>();
         foreach (var entry in entries)
         {
+            if (entry is CommandParameterAst { Name: "-", Value: null }) continue;
             var expression = entry is CommandArgumentAst argument ? argument.Value : ((CommandParameterAst)entry).Value;
             var value = expression is null ? true : await EvaluateExpressionAsync(expression, cancellationToken);
             value = PowerShellWasmOutput.AsCommandArgument(value);
@@ -841,6 +846,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
         executionContext.TryGetFunction(commandName, out var function);
         commands.TryGetValue(commandName, out var command);
+        var isOutNull = scriptBlock is null && function is null && command is OutNullCommand;
+        // A sole Out-Null is elided after evaluating its arguments, before binding or creating common capture variables.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L462-L502
+        if (isOutNull && soleCommand) evaluatedEntries.Clear();
+        string BuiltInParameterName(string name) => isOutNull ? OutNullCommand.ResolveParameter(executionContext, name) : name;
         var declarations = scriptBlock?.Parameters ?? function?.Parameters;
         if (evaluatedEntries.Any(entry => entry.IsSplat))
             evaluatedEntries = ExpandSplatArguments(evaluatedEntries);
@@ -851,9 +861,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             if (entry.Name is null) continue;
             var declared = ResolveParameter(declarations, entry.Name);
-            var name = declared?.Name ?? entry.Name;
+            var name = declared?.Name ?? BuiltInParameterName(entry.Name);
             if (declarations is not null && declared is null && !IsCommonParameter(name)) continue;
-            if (!explicitNames.Add(name)) throw new InvalidOperationException($"Parameter '-{name}' was specified more than once.");
+            if (!explicitNames.Add(name))
+            {
+                if (isOutNull) throw OutNullCommand.BindingError(executionContext, "ParameterAlreadyBound",
+                    $"Cannot bind parameter because parameter '{name}' is specified more than once.");
+                throw new InvalidOperationException($"Parameter '-{name}' was specified more than once.");
+            }
         }
 
         for (var index = 0; index < evaluatedEntries.Count; index++)
@@ -870,7 +885,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
                         if (string.IsNullOrEmpty(item.Key)) throw new InvalidOperationException("A splatted parameter name cannot be empty.");
                         var keyName = GetSplatBindingName(item.Key);
                         var declaration = ResolveParameter(declarations, keyName);
-                        var name = declaration?.Name ?? keyName;
+                        var name = declaration?.Name ?? BuiltInParameterName(keyName);
                         if (declarations is not null && declaration is null && !IsCommonParameter(name))
                         {
                             var marker = executionContext.MarkSplatParameter(GetSplatParameterText(item.Key), item.Key);
@@ -893,7 +908,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             }
 
             var declared = ResolveParameter(declarations, entry.Name);
-            var canonicalName = declared?.Name ?? entry.Name;
+            var canonicalName = declared?.Name ?? BuiltInParameterName(entry.Name);
             if (!entry.HasValue && index + 1 < evaluatedEntries.Count && evaluatedEntries[index + 1] is { Name: null, IsSplat: false } next)
             {
                 entry = entry with { HasValue = true, Value = next.Value };
@@ -917,6 +932,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             }
             else
             {
+                if (isOutNull && !isSwitch && !entry.HasValue)
+                    throw OutNullCommand.BindingError(executionContext, "MissingArgument", $"Missing an argument for parameter '{canonicalName}'.");
                 if (declared is not null && !isSwitch && !entry.HasValue)
                 {
                     throw new InvalidOperationException($"Missing argument for parameter '-{canonicalName}'.");
@@ -927,16 +944,21 @@ internal sealed partial class PowerShellWasmAstExecutor(
         }
 
         arguments.AddRange(unknownSplatArguments);
+        if (isOutNull && arguments.Count != 0)
+            throw OutNullCommand.BindingError(executionContext, "PositionalParameterNotFound",
+                $"A positional parameter cannot be found that accepts argument '{ToInvariantString(arguments[0])}'.");
         var commonParameters = PowerShellWasmCommonParameters.From(parameters);
         if (scriptBlock is not null)
         {
             var invocation = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
-            return new(commonParameters, hasInput => scriptBlock.CreateCommandProcessor(invocation, hasInput, dotSource));
+            return new(commonParameters, hasInput => scriptBlock.CreateCommandProcessor(invocation, hasInput, dotSource),
+                commandAst.MergedStreams, commandAst.SuppressedStreams);
         }
 
         if (function is not null)
         {
-            return new(commonParameters, hasInput => CreateFunctionProcessor(function, parameters, arguments, hasInput, dotSource));
+            return new(commonParameters, hasInput => CreateFunctionProcessor(function, parameters, arguments, hasInput, dotSource),
+                commandAst.MergedStreams, commandAst.SuppressedStreams);
         }
 
         if (command is null)
@@ -948,7 +970,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var context = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
         return new(commonParameters, hasInput => command is IPowerShellWasmPipelineCommand incremental
             ? incremental.CreateProcessor(context, hasInput)
-            : CreateBufferedProcessor(hasInput, (input, token) => InvokeLegacyCommandAsync(command, context.WithPipelineInput(input), token)));
+            : CreateBufferedProcessor(hasInput, (input, token) => InvokeLegacyCommandAsync(command, context.WithPipelineInput(input), token)),
+            commandAst.MergedStreams, commandAst.SuppressedStreams);
     }
 
     private sealed record UnboundCommandArgument(object? Value);
@@ -1041,7 +1064,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
     }
 
     private sealed record PreparedCommand(PowerShellWasmCommonParameters Common,
-        Func<bool, IPowerShellWasmPipelineProcessor> CreateProcessor);
+        Func<bool, IPowerShellWasmPipelineProcessor> CreateProcessor,
+        MergedStreams MergedStreams = MergedStreams.None, MergedStreams SuppressedStreams = MergedStreams.None);
 
     private sealed class DelegateProcessor(
         Func<CancellationToken, ValueTask> begin,
@@ -1064,6 +1088,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         private readonly PowerShellWasmExecutionContext.Activation _caller;
         private readonly PowerShellWasmCommonParameters _common;
         private readonly PowerShellWasmCommonParameters.Invocation _captures;
+        private readonly MergedStreams _mergedStreams;
+        private readonly MergedStreams _suppressedStreams;
         private readonly IPowerShellWasmPipelineProcessor _processor;
         private bool _begun;
         private bool _completed;
@@ -1075,6 +1101,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             _context = context;
             _caller = caller;
             _common = prepared.Common;
+            _mergedStreams = prepared.MergedStreams;
+            _suppressedStreams = prepared.SuppressedStreams;
             _processor = prepared.CreateProcessor(hasInput);
             _captures = _common.CreateInvocation(context);
         }
@@ -1115,7 +1143,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             using var activation = _context.Activate(_caller);
             using var scriptCaller = _context.WithScriptCaller(_caller);
             using var preferences = _common.Apply(_context);
-            using var errors = _context.ObserveErrors(_captures.ObserveError);
+            using var diagnostics = _context.ObserveDiagnostics(_captures.ObserveDiagnostic);
             using var output = _context.RouteOutput(EmitAsync);
             try { await invoke(token); }
             catch (OperationCanceledException) { throw; }
@@ -1126,6 +1154,9 @@ internal sealed partial class PowerShellWasmAstExecutor(
         private ValueTask EmitAsync(object? record, CancellationToken token)
         {
             record = _captures.ObserveOutput(record);
+            if (PowerShellWasmExecutionContext.TryMergeStream(record, _mergedStreams, out var merged, out var information))
+                record = information ? _captures.ObserveOutput(merged) : merged;
+            if (PowerShellWasmExecutionContext.IsStreamSuppressed(record, _suppressedStreams)) return ValueTask.CompletedTask;
             return PowerShellWasmExecutionContext.IsStreamRecord(record) || Next is null
                 ? _context.WriteToPortAsync(_caller.Output, record, token)
                 : Next.ProcessAsync(record, token);
@@ -1273,6 +1304,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             case BareWordExpressionAst bareWord:
                 return bareWord.Value;
+            case RedirectedExpressionAst redirected:
+                return await EvaluateRedirectedExpressionAsync(redirected, cancellationToken);
             case NumberExpressionAst number:
                 return number.Value;
             case StringExpressionAst text:
@@ -1353,6 +1386,35 @@ internal sealed partial class PowerShellWasmAstExecutor(
             default:
                 return null;
         }
+    }
+
+    private async ValueTask<object?> EvaluateRedirectedExpressionAsync(RedirectedExpressionAst redirected, CancellationToken token)
+    {
+        var output = new List<object?>();
+        var caller = executionContext.CurrentOutputPort;
+        using var route = executionContext.RouteOutput((record, ct) =>
+        {
+            if (PowerShellWasmExecutionContext.TryMergeStream(record, redirected.Streams, out var merged, out _))
+                record = merged;
+            if (PowerShellWasmExecutionContext.IsStreamSuppressed(record, redirected.SuppressedStreams)) return ValueTask.CompletedTask;
+            if (PowerShellWasmExecutionContext.IsStreamRecord(record))
+                return executionContext.WriteToPortAsync(caller, record, ct);
+            output.Add(record);
+            return ValueTask.CompletedTask;
+        });
+        var expression = redirected.Expression;
+        while (expression is ParenthesizedExpressionAst group) expression = group.Expression;
+        // Send the clause's records to their designated pipes as they arrive, retaining mixed-stream order.
+        switch (expression)
+        {
+            case SubexpressionAst sub: await ExecuteScriptAsync(sub.Script, token); break;
+            case StatementExpressionAst statement: await ExecuteStatementAsync(statement.Statement, [], token); break;
+            case ScriptExpressionAst script: await ExecuteScriptAsync(script.Script, token); break;
+            default:
+                await executionContext.WriteExpressionOutputAsync(await EvaluateExpressionAsync(expression, token), token);
+                break;
+        }
+        return ToCapturedExpressionValue(output);
     }
 
     private object? EvaluateVariable(string name) =>
@@ -1732,6 +1794,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             // Cmdlet callbacks use their command caller. Language constructs invoke from the active script scope.
             using var callerScope = invocation is PowerShellWasmScriptBlockInvocation.Collection or PowerShellWasmScriptBlockInvocation.SwitchPredicate
+                or PowerShellWasmScriptBlockInvocation.ReplaceEvaluator or PowerShellWasmScriptBlockInvocation.SplitPredicate
                 ? null : executionContext.EnterScriptCaller();
             if (invocation == PowerShellWasmScriptBlockInvocation.Host)
             {
@@ -2481,7 +2544,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             return true;
         }
 
-        if (TryGetCollectionProperty(target, memberName, out var collectionValue))
+        if (target is not PowerShellWasmDiagnosticRecord && TryGetCollectionProperty(target, memberName, out var collectionValue))
         {
             value = collectionValue;
             return true;
@@ -2941,12 +3004,16 @@ internal sealed partial class PowerShellWasmAstExecutor(
         object? Read(object? item)
         {
             item = PowerShellWasmOutput.AsNull(item);
+            // GroupCollection uses its string indexer even for numeric-looking names, and returns an empty Group for misses.
+            // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Text.RegularExpressions/src/System/Text/RegularExpressions/GroupCollection.cs#L38-L40
+            if (target is GroupCollection namedGroups && item is string groupName) return namedGroups[groupName];
             // An unavailable conversion is an error; a supported conversion that fails returns a missing slot.
             if (!CanConvertIndex(item)) throw new InvalidOperationException("The index cannot be converted to System.Int32.");
             try
             {
                 var position = (int)ConvertNumericValue("int", item);
                 if (position < 0) position += length;
+                if (target is GroupCollection groups) return groups[position];
                 if (position >= 0 && position < length)
                     return target is string characters ? characters[position] : ((IList)target)[position];
             }
@@ -3054,15 +3121,12 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var right = await EvaluateExpressionAsync(binary.Right, cancellationToken);
         if (binary.Operator is PowerShellWasmBinaryOperator.Split or PowerShellWasmBinaryOperator.CaseSensitiveSplit)
             return await SplitAsync(left, right, binary.Operator == PowerShellWasmBinaryOperator.Split, cancellationToken);
+        if (binary.Operator is PowerShellWasmBinaryOperator.Replace or PowerShellWasmBinaryOperator.CaseSensitiveReplace)
+            return await ReplaceAsync(left, right, binary.Operator == PowerShellWasmBinaryOperator.CaseSensitiveReplace, cancellationToken);
         if (TryApplyCollectionComparison(left, binary.Operator, right, out var collectionComparison))
         {
             return collectionComparison;
         }
-
-        if (binary.Operator is PowerShellWasmBinaryOperator.Replace or PowerShellWasmBinaryOperator.CaseSensitiveReplace &&
-            TryEnumerateCollectionOperatorOperand(left, out var items))
-            return items.Select(item => ReplaceString(item, right, binary.Operator == PowerShellWasmBinaryOperator.CaseSensitiveReplace))
-                .Cast<object?>().ToArray();
 
         return ApplyBinaryOperator(left, binary.Operator, right);
     }
@@ -3172,7 +3236,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.NotLike => !WildcardMatch(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.Match => RegexMatch(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotMatch => !RegexMatch(left, right, caseSensitive: false),
-            PowerShellWasmBinaryOperator.Replace => ReplaceString(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.Contains => Contains(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotContains => !Contains(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.In => Contains(right, left, caseSensitive: false),
@@ -3190,7 +3253,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.CaseSensitiveNotLike => !WildcardMatch(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveMatch => RegexMatch(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotMatch => !RegexMatch(left, right, caseSensitive: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveReplace => ReplaceString(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveContains => Contains(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotContains => !Contains(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveIn => Contains(right, left, caseSensitive: true),
@@ -3432,6 +3494,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (value is bool boolean) return boolean ? 1 : 0;
         if (value is sbyte or byte or short or ushort) return Convert.ToInt32(value, CultureInfo.InvariantCulture);
         if (value is char character) return (int)character;
+        if (value is RegexOptions options) return (int)options;
         if (value is float single) return (double)single;
         if (value is int or uint or long or ulong or double or decimal or BigInteger) return value;
         if (value is string text)
@@ -3674,7 +3737,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             : Convert.ToInt64(floating, CultureInfo.InvariantCulture);
     }
 
-    private static object BitwiseNot(object? value) => ToBitwiseInteger(value) switch
+    private static object BitwiseNot(object? value) => value is RegexOptions options ? ~options : ToBitwiseInteger(value) switch
     {
         BigInteger big => (object)~big, ulong wide => ~wide, long wide => ~wide, uint unsigned => ~unsigned,
         int number => ~number, _ => throw new InvalidOperationException("The value cannot be used for a bitwise operation.")
@@ -3682,6 +3745,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
     private static object ShiftNumber(object? left, object? right, PowerShellWasmBinaryOperator op)
     {
+        if (left is RegexOptions) throw new InvalidOperationException("Shift operators are undefined for RegexOptions.");
         var value = ToBitwiseInteger(left);
         var shift = (int)ConvertNumericValue("int", right);
         var shiftLeft = op == PowerShellWasmBinaryOperator.ShiftLeft;
@@ -3699,7 +3763,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
     private static object BitwiseBinary(object? left, object? right, PowerShellWasmBinaryOperator op)
     {
         var lhs = ToArithmeticNumber(left);
-        var rhs = ToArithmeticNumber(right);
+        var rhs = left is RegexOptions && right is string name && Enum.TryParse<RegexOptions>(name, true, out var flags)
+            ? (int)flags : ToArithmeticNumber(right);
         var big = lhs is BigInteger || rhs is BigInteger;
         var real = lhs is double or decimal || rhs is double or decimal;
         if (big && real) throw new InvalidOperationException("BigInteger bitwise operands must be integral.");
@@ -3722,6 +3787,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.BitwiseXor => a ^ b,
             _ => throw new InvalidOperationException($"Operator '{op}' is not bitwise.")
         };
+        if (left is RegexOptions && !real) return (RegexOptions)unchecked((int)(uint)(result & uint.MaxValue));
         return kind switch
         {
             "bigint" => (object)result, "ulong" => (ulong)(result & ulong.MaxValue), "long" => (long)result,
@@ -3827,6 +3893,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             DateTimeOffset => "datetimeoffset",
             TimeSpan => "timespan",
             Guid => "guid",
+            RegexOptions => "System.Text.RegularExpressions.RegexOptions",
             _ => null
         };
         if (supportedType is not null && left is IComparable comparable)
@@ -3875,11 +3942,12 @@ internal sealed partial class PowerShellWasmAstExecutor(
         PowerShellWasmWildcardPattern.IsMatch(ToInvariantString(left), ToInvariantString(right), caseSensitive);
 
     private static bool RegexIsMatch(object? left, object? right, bool caseSensitive) =>
-        Regex.IsMatch(ToInvariantString(left), ToInvariantString(right), RegexOptionsFor(caseSensitive));
+        right is Regex pattern ? pattern.IsMatch(ToInvariantString(left))
+            : Regex.IsMatch(ToInvariantString(left), ToInvariantString(right), RegexOptionsFor(caseSensitive));
 
     private bool RegexMatch(object? left, object? right, bool caseSensitive)
     {
-        var regex = new Regex(ToInvariantString(right), RegexOptionsFor(caseSensitive));
+        var regex = right as Regex ?? new Regex(ToInvariantString(right), RegexOptionsFor(caseSensitive));
         var match = regex.Match(ToInvariantString(left));
         if (match.Success)
         {
@@ -3901,12 +3969,63 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return match.Success;
     }
 
-    private static string ReplaceString(object? left, object? right, bool caseSensitive)
+    // ParserOps.ReplaceOperator prepares the regex once and invokes the replacement block in the current scope with $_ set to a Match.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L891-L1019
+    private async ValueTask<object> ReplaceAsync(object? left, object? right, bool caseSensitive, CancellationToken cancellationToken)
     {
-        var args = Enumerate(right).Select(ToInvariantString).ToArray();
-        var pattern = args.Length > 0 ? args[0] : string.Empty;
-        var replacement = args.Length > 1 ? args[1] : string.Empty;
-        return Regex.Replace(ToInvariantString(left), pattern, replacement, RegexOptionsFor(caseSensitive));
+        object? pattern = right, replacement = string.Empty;
+        if (right is IList operands)
+        {
+            if (operands.Count > 2)
+                throw executionContext.CreateRuntimeException($"The -replace operator allows only two elements to follow it, not {operands.Count}.", "BadReplaceArgument");
+            pattern = operands.Count > 0 ? operands[0] : string.Empty;
+            if (operands.Count == 2) replacement = operands[1];
+        }
+
+        var regex = pattern as Regex;
+        if (regex is null)
+        {
+            var patternText = ToExpandableString(pattern);
+            try { regex = new Regex(patternText, caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase); }
+            catch (ArgumentException)
+            {
+                throw executionContext.CreateRuntimeException($"The regular expression pattern {patternText} is not valid.", "InvalidRegularExpression");
+            }
+        }
+        var callback = replacement as PowerShellWasmScriptBlock;
+        var template = callback is null ? ToExpandableString(replacement) : string.Empty;
+
+        async ValueTask<string> ReplaceItemAsync(object? item)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var text = ToExpandableString(item);
+            if (callback is null) return executionContext.AsPlainString(regex.Replace(text, template));
+            var match = regex.Match(text);
+            if (!match.Success) return executionContext.AsPlainString(text);
+
+            // Regex's MatchEvaluator is synchronous. Await each script in match order, including for a right-to-left regex.
+            var replacements = new List<(int Index, int Length, string Text)>();
+            for (; match.Success; match = match.NextMatch())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var output = await callback.InvokeCallbackAsync(match, null, null, PowerShellWasmScriptBlockInvocation.ReplaceEvaluator, cancellationToken);
+                replacements.Add((match.Index, match.Length, ToExpandableString(ToCapturedExpressionValue(output))));
+            }
+            if (regex.RightToLeft) replacements.Reverse();
+            var result = new StringBuilder(text.Length);
+            var start = 0;
+            foreach (var part in replacements)
+            {
+                result.Append(text, start, part.Index - start).Append(part.Text);
+                start = part.Index + part.Length;
+            }
+            return result.Append(text, start, text.Length - start).ToString();
+        }
+
+        if (!TryEnumerateCollectionOperatorOperand(left, out var items)) return await ReplaceItemAsync(left);
+        var strings = new List<object?>();
+        foreach (var item in items) strings.Add(await ReplaceItemAsync(item));
+        return strings.ToArray();
     }
 
     // Adapted from ParserOps.SplitOperatorImpl: unpack the right operand once and apply the
@@ -4308,6 +4427,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             null => false,
             bool boolValue => boolValue,
+            RegexOptions options => options != RegexOptions.None,
             byte byteValue => byteValue != 0,
             sbyte signedByte => signedByte != 0,
             short small => small != 0,
@@ -4334,7 +4454,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             _ => true
         };
 
-    private static string ToInvariantString(object? value) => value switch
+    internal static string ToInvariantString(object? value) => value switch
     {
         // PSObject.ToStringEmptyBaseObject formats the direct properties when converting a custom record to text.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshObject.cs#L1155-L1187

@@ -79,6 +79,7 @@ public sealed class PowerShellWasmRuntime
         RegisterCommand("irm", new InvokeRestMethodCommand(httpClient));
 #endif
         RegisterCommand("Out-String", new OutStringCommand());
+        RegisterCommand("Out-Null", new OutNullCommand());
         RegisterCommand("Remove-Variable", new RemoveVariableCommand());
         RegisterCommand("rv", new RemoveVariableCommand());
         RegisterCommand("Select-Object", new SelectObjectCommand());

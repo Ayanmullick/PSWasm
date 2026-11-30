@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
+using System.Text.RegularExpressions;
 #if PSWASM_CRYPTO
 using System.Security.Cryptography;
 using System.Text;
@@ -56,6 +57,10 @@ internal static class PowerShellWasmDotNetBridge
     private const string UriType = "System.Uri";
 #endif
     private const string StringType = "System.String";
+    private const string RegexNamespace = "System.Text.RegularExpressions.";
+    private const string RegexType = RegexNamespace + nameof(Regex);
+    private const string RegexOptionsType = RegexNamespace + nameof(RegexOptions);
+    private const string MatchType = RegexNamespace + nameof(Match);
 
     private static readonly IReadOnlyDictionary<string, string> TypeAliases = CreateTypeAliases();
 
@@ -64,6 +69,13 @@ internal static class PowerShellWasmDotNetBridge
         // Core numeric accelerators resolve only to this bridge's explicit value-type allowlist.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/TypeResolver.cs#L732-L783
         var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        aliases["regex"] = RegexType;
+        foreach (var name in new[] { nameof(Regex), nameof(RegexOptions), nameof(Match), nameof(Group), nameof(Capture),
+            nameof(GroupCollection), nameof(CaptureCollection) })
+        {
+            var fullName = RegexNamespace + name;
+            aliases[fullName] = aliases["Text.RegularExpressions." + name] = fullName;
+        }
         foreach (var (alias, fullName) in new[]
         {
             ("object", ObjectType), ("string", StringType), ("char", "System.Char"), ("bool", "System.Boolean"),
@@ -113,6 +125,12 @@ internal static class PowerShellWasmDotNetBridge
         aliases[OrderedDictionaryType] = OrderedDictionaryType;
         aliases["Collections.IDictionary"] = DictionaryType;
         aliases[DictionaryType] = DictionaryType;
+        foreach (var name in new[] { "ErrorRecord", "WarningRecord", "VerboseRecord", "DebugRecord", "InformationRecord",
+            "InformationalRecord", "HostInformationMessage" })
+        {
+            var qualified = "Management.Automation." + name;
+            aliases[qualified] = aliases["System." + qualified] = "System." + qualified;
+        }
         aliases["ArrayList"] = ArrayListType;
         aliases["System.Collections.ArrayList"] = ArrayListType;
 #if PSWASM_CRYPTO
@@ -159,6 +177,12 @@ internal static class PowerShellWasmDotNetBridge
             return true;
         }
 
+        if (fullName == RegexType)
+        {
+            value = ConstructRegex(arguments);
+            return true;
+        }
+
         if (IsGenericListType(fullName))
         {
             value = ConstructGenericList(fullName, arguments);
@@ -194,6 +218,26 @@ internal static class PowerShellWasmDotNetBridge
             return false;
         }
 
+        if (input is PowerShellWasmDiagnosticRecord diagnostic && DiagnosticTypeMatches(diagnostic, fullName))
+        {
+            value = diagnostic;
+            return true;
+        }
+        if (fullName == RegexType)
+        {
+            value = input is Regex or null ? input : new Regex(ToInvariantString(input));
+            return true;
+        }
+        if (fullName == RegexOptionsType)
+        {
+            value = ConvertRegexOptions(input);
+            return true;
+        }
+        if (fullName.StartsWith(RegexNamespace, StringComparison.Ordinal) && TryTypeMatches(fullName, input, out var regexMatch) && regexMatch)
+        {
+            value = input;
+            return true;
+        }
         if (fullName == WhereModeType)
         {
             value = ConvertWhereMode(input);
@@ -267,9 +311,21 @@ internal static class PowerShellWasmDotNetBridge
             matches = PowerShellWasmExceptionTypes.IsAssignableFrom(fullName, exceptionType);
             return true;
         }
+        if (input is PowerShellWasmDiagnosticRecord record)
+        {
+            matches = DiagnosticTypeMatches(record, fullName);
+            return true;
+        }
 
         matches = fullName switch
         {
+            RegexType => input is Regex,
+            RegexOptionsType => input is RegexOptions,
+            MatchType => input is Match,
+            RegexNamespace + nameof(Group) => input is Group,
+            RegexNamespace + nameof(Capture) => input is Capture,
+            RegexNamespace + nameof(GroupCollection) => input is GroupCollection,
+            RegexNamespace + nameof(CaptureCollection) => input is CaptureCollection,
             MathType => input is PowerShellWasmDotNetType type &&
                 type.FullName.Equals(MathType, StringComparison.OrdinalIgnoreCase),
             DoubleType => input is double,
@@ -333,6 +389,17 @@ internal static class PowerShellWasmDotNetBridge
             .Any(name => name.Equals(memberName, StringComparison.OrdinalIgnoreCase)))
         {
             value = Enum.Parse<PowerShellWasmWhereMode>(memberName, ignoreCase: true);
+            return true;
+        }
+
+        if (type.FullName == RegexOptionsType && Enum.GetNames<RegexOptions>().Contains(memberName, StringComparer.OrdinalIgnoreCase))
+        {
+            value = Enum.Parse<RegexOptions>(memberName, ignoreCase: true);
+            return true;
+        }
+        if (type.FullName == RegexType && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
+        {
+            value = new PowerShellWasmDotNetMethod(RegexType, memberName, null, IsStatic: true);
             return true;
         }
 
@@ -500,6 +567,26 @@ internal static class PowerShellWasmDotNetBridge
         return false;
     }
 
+    private static Regex ConstructRegex(IReadOnlyList<object?> arguments) => arguments.Count switch
+    {
+        1 => new Regex(ToInvariantString(arguments[0])),
+        2 => new Regex(ToInvariantString(arguments[0]), ConvertRegexOptions(arguments[1])),
+        _ => throw new InvalidOperationException("Regex construction requires a pattern and optionally its matching options.")
+    };
+
+    private static RegexOptions ConvertRegexOptions(object? value) => value switch
+    {
+        RegexOptions options => options,
+        string names => Enum.Parse<RegexOptions>(names, ignoreCase: true),
+        _ => (RegexOptions)ToInt32(value)
+    };
+
+    private static bool DiagnosticTypeMatches(PowerShellWasmDiagnosticRecord record, string fullName) =>
+        fullName is ObjectType or CustomObjectType || fullName == record.TypeName ||
+        fullName == "System.Management.Automation.InformationalRecord" &&
+        record.TypeName is "System.Management.Automation.WarningRecord" or "System.Management.Automation.VerboseRecord"
+            or "System.Management.Automation.DebugRecord";
+
     internal static bool TryGetInstanceMember(object target, string memberName, out object? value)
     {
         value = null;
@@ -518,12 +605,36 @@ internal static class PowerShellWasmDotNetBridge
         }
 
         if (memberName.Equals("ToString", StringComparison.OrdinalIgnoreCase) &&
-            PowerShellWasmAstExecutor.IsComparisonNumber(target))
+            (target is PowerShellWasmDiagnosticRecord or Regex or RegexOptions or Capture or GroupCollection or CaptureCollection ||
+                PowerShellWasmAstExecutor.IsComparisonNumber(target)))
         {
             value = new PowerShellWasmDotNetMethod(ObjectType, memberName, target, IsStatic: false);
             return true;
         }
 
+        if (target is PowerShellWasmDiagnosticRecord) return false;
+
+        // Scripted replacements receive the BCL Match. Expose its result and capture data without arbitrary member access.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L1004-L1017
+        if (target is Capture capture)
+        {
+            value = memberName.ToLowerInvariant() switch
+            {
+                "value" => capture.Value, "length" => capture.Length, "index" => capture.Index,
+                "name" when capture is Group group => group.Name,
+                "success" when capture is Group group => group.Success,
+                "captures" when capture is Group group => group.Captures,
+                "groups" when capture is Match match => match.Groups,
+                "result" when capture is Match match => new PowerShellWasmDotNetMethod(MatchType, memberName, match, IsStatic: false),
+                _ => null
+            };
+            return value is not null;
+        }
+        if (target is Regex regex && memberName.Equals("Options", StringComparison.OrdinalIgnoreCase))
+        {
+            value = regex.Options;
+            return true;
+        }
         if (target is DictionaryEntry entry)
         {
             if (IsMember(memberName, "Key", "Name")) value = entry.Key;
@@ -640,6 +751,12 @@ internal static class PowerShellWasmDotNetBridge
 
     private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments)
     {
+        if (method.DeclaringType == RegexType && method.IsStatic) return ConstructRegex(arguments);
+        if (method.DeclaringType == MatchType && method.Target is Match match)
+        {
+            RequireArgumentCount(method, arguments, 1);
+            return match.Result(ToInvariantString(arguments[0]));
+        }
         if (method.IsStatic && method.Name.Equals("new", StringComparison.OrdinalIgnoreCase) &&
             method.DeclaringType is HashtableType or OrderedDictionaryType)
             return ConstructDictionary(method.DeclaringType, arguments);
@@ -652,6 +769,11 @@ internal static class PowerShellWasmDotNetBridge
 
         if (method.DeclaringType == ObjectType && method.Name.Equals("ToString", StringComparison.OrdinalIgnoreCase))
         {
+            if (method.Target is PowerShellWasmDiagnosticRecord diagnostic)
+            {
+                RequireArgumentCount(method, arguments, 0);
+                return diagnostic.ToString();
+            }
             if (method.Target is IFormattable number && PowerShellWasmAstExecutor.IsComparisonNumber(method.Target))
             {
                 if (arguments.Count > 1) throw new InvalidOperationException("Numeric ToString accepts an optional format string.");
@@ -806,6 +928,13 @@ internal static class PowerShellWasmDotNetBridge
         PowerShellWasmExceptionTypes.TryGetDescriptorType(value, out var exceptionType) ? exceptionType : value switch
     {
         string[] => "System.String[]",
+        Regex => RegexType,
+        RegexOptions => RegexOptionsType,
+        Match => MatchType,
+        Group => RegexNamespace + nameof(Group),
+        Capture => RegexNamespace + nameof(Capture),
+        GroupCollection => RegexNamespace + nameof(GroupCollection),
+        CaptureCollection => RegexNamespace + nameof(CaptureCollection),
         bool[] when value.GetType() == typeof(bool[]) => "System.Boolean[]",
         char[] when value.GetType() == typeof(char[]) => "System.Char[]",
         byte[] when value.GetType() == typeof(byte[]) => "System.Byte[]",
@@ -825,6 +954,7 @@ internal static class PowerShellWasmDotNetBridge
         TimeSpan[] => "System.TimeSpan[]",
         object[] array when array.GetType() == typeof(object[]) => "System.Object[]",
         OrderedDictionary => OrderedDictionaryType,
+        PowerShellWasmDiagnosticRecord diagnostic => diagnostic.TypeName,
         Hashtable => HashtableType,
         PowerShellWasmCustomObject => "System.Management.Automation.PSCustomObject",
         DictionaryEntry => "System.Collections.DictionaryEntry",

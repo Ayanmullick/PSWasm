@@ -13,7 +13,7 @@ public static class PowerShellWasmTokenizer
     public static IReadOnlyList<PowerShellWasmToken> Tokenize(string script) => Tokenize(script, simpleMemberContext: false);
 
     internal static IReadOnlyList<PowerShellWasmToken> Tokenize(string script, bool simpleMemberContext,
-        IReadOnlySet<int>? genericMemberCommentOffsets = null)
+        IReadOnlySet<int>? genericMemberCommentOffsets = null, IReadOnlySet<int>? memberRedirections = null)
     {
         var tokens = new List<PowerShellWasmToken>();
         var leadingWhitespace = false;
@@ -90,6 +90,17 @@ public static class PowerShellWasmTokenizer
                 continue;
             }
 
+            // Scan redirections as operators only at a token boundary, never inside quoted or generic words.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs
+            if ((ch == '>' || (ch is >= '1' and <= '6' or '*') && position + 1 < script.Length && script[position + 1] == '>') &&
+                (simpleMemberContext || memberRedirections?.Contains(position) == true || !ContinuesGenericArgument()))
+            {
+                var index = ch == '>' ? position + 1 : position + 2;
+                if (index < script.Length && script[index] == '>') index++;
+                else if (index + 1 < script.Length && script[index] == '&' && char.IsAsciiDigit(script[index + 1])) index += 2;
+                Add(PowerShellWasmTokenKind.Redirection, script[position..index], index - position);
+                continue;
+            }
             switch (ch)
             {
                 case ';':
@@ -209,9 +220,9 @@ public static class PowerShellWasmTokenizer
                 case '\u2013':
                 case '\u2014':
                 case '\u2015':
-                    if (position + 1 < script.Length && script[position + 1] == '-')
+                    if (position + 1 < script.Length && PowerShellWasmNumericLiteral.IsDash(script[position + 1]))
                     {
-                        Add(PowerShellWasmTokenKind.MinusMinus, "--", 2);
+                        Add(PowerShellWasmTokenKind.MinusMinus, script.Substring(position, 2), 2);
                         break;
                     }
 
@@ -613,6 +624,7 @@ public static class PowerShellWasmTokenizer
             while (position < script.Length)
             {
                 var current = script[position];
+                if (current == '>' && (simpleMemberContext || memberRedirections?.Contains(position) == true)) break;
                 if (current == '`')
                 {
                     position++;
@@ -833,5 +845,5 @@ public static class PowerShellWasmTokenizer
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/CharTraits.cs#L263-L282
     private static bool IsSingleQuote(char ch) => ch is '\'' or '\u2018' or '\u2019' or '\u201a' or '\u201b';
     private static bool IsDoubleQuote(char ch) => ch is '"' or '\u201c' or '\u201d' or '\u201e';
-    private static bool IsQuote(char ch) => IsSingleQuote(ch) || IsDoubleQuote(ch);
+    internal static bool IsQuote(char ch) => IsSingleQuote(ch) || IsDoubleQuote(ch);
 }

@@ -88,7 +88,8 @@ public enum PowerShellWasmTokenKind
     Number,
     StringLiteral,
     ExpandableStringLiteral,
-    Identifier
+    Identifier,
+    Redirection
 }
 
 public readonly record struct PowerShellWasmToken(

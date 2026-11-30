@@ -5,8 +5,143 @@ internal static class OutputCaptureVerification
     public static async ValueTask VerifyAsync()
     {
         // Native PowerShell verifies record boundaries, stream order, and script-observable value shapes.
+        const string outNullCommandId = ",Microsoft.PowerShell.Commands.OutNullCommand";
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
         {
+            ("Out-Null literal input and empty invocation", """
+Out-Null
+Out-Null -InputObject 'hidden'
+Out-Null -InputObject @(1,2)
+Out-Null -InputObject $null
+'a',$null,2 | Out-Null
+'after'
+""", [new("Output", "after")]),
+
+            ("Out-Null terminal shortcut permits otherwise invalid parameters", """
+Out-Null positional
+Out-Null 1 2
+Out-Null -Missing 1
+Out-Null -InputObject
+Out-Null -InputObject x -InputObject y
+1,2 | Out-Null -InputObject 9 -ErrorVariable ignored
+"$?|$($Error.Count)|$($null -eq $ignored)"
+""", [new("Output", "True|0|True")]),
+
+            ("Out-Null upstream side effects and empty output", """
+$state = @{ trace = '' }
+$items = @(1,$null,3 | ForEach-Object {
+    $state.trace += "[$_]"
+    $_
+} | Out-Null)
+"$($items.Count)|$($state.trace)"
+""", [new("Output", "0|[1][][3]")]),
+
+            ("Out-Null separate upstream diagnostic streams", """
+function Send-Records {
+    'begin'
+    Write-Warning 'notice'
+    Write-Error 'failure'
+    Write-Verbose 'detail' -Verbose
+    Write-Debug 'trace' -Debug
+    Write-Information 'info' -InformationAction Continue
+    'end'
+}
+Send-Records | Out-Null
+'after'
+""", [new("Warning", "notice"), new("Error", "failure"), new("Verbose", "detail"), new("Debug", "trace"),
+                new("Information", "info"), new("Output", "after")]),
+
+            ("Out-Null merged diagnostic streams are drained", """
+function Send-Records { 'begin'; Write-Warning 'hidden'; Write-Error 'hidden'; 'end' }
+Send-Records *>&1 | Out-Null
+'after'
+""", [new("Output", "after")]),
+
+            ("Out-Null downstream predicate sees no input and aggregation completes", """
+$state = @{ calls = 0; delivered = 0 }
+$result = 1..4 | ForEach-Object { $state.calls++; $_ } | Out-Null | Where-Object { $state.delivered++; $true } | Measure-Object
+"$($state.calls)|$($state.delivered)|$($result.Count)"
+""", [new("Output", "4|0|0")]),
+
+            ("Out-Null downstream first selection cannot stop a drained pipeline", """
+$state = @{ calls = 0 }
+$r = @(1..4 | ForEach-Object { $state.calls++; $_ } | Out-Null | Select-Object -First 1)
+"$($state.calls)|$($r.Count)"
+""", [new("Output", "4|0")]),
+
+            ("Out-Null upstream first selection still stops its producer", """
+$state = @{ calls = 0 }
+$r = @(1..5 | ForEach-Object { $state.calls++; $_ } | Select-Object -First 2 | Out-Null)
+"$($state.calls)|$($r.Count)"
+""", [new("Output", "2|0")]),
+
+            ("Out-Null upstream terminating failure survives sink", """
+$state = @{ seen = '' }
+try {
+    1..3 | ForEach-Object { $state.seen += $_; if ($_ -eq 2) { throw 'source stopped' }; $_ } | Out-Null
+    'unreachable'
+} catch { $_.Exception.Message }
+$state.seen
+""", [new("Output", "source stopped"), new("Output", "12")]),
+
+            ("Out-Null shortcut evaluates expressions and preserves common parameter variables", """
+$state = @{ seen = 0 }
+function New-Value { $state.seen++; 'value' }
+$sink = 'before'
+Out-Null (New-Value) (New-Value) -Unknown (New-Value) -OutVariable sink
+"$($state.seen)|$sink|$?"
+""", [new("Output", "3|before|True")]),
+
+            ("Out-Null upstream and sink capture independently", """
+$items = @(Write-Output 1,2,3 -OutVariable before | Out-Null -OutVariable after)
+"$($items.Count)|$($before -join ',')|$($after.Count)"
+""", [new("Output", "0|1,2,3|0")]),
+
+            ("Out-Null command input activates parameter binding", """
+try { Write-Output 1 | Out-Null -Unknown 1 } catch { "named:$($_.FullyQualifiedErrorId)" }
+try { Write-Output 1 | Out-Null bare } catch { "position:$($_.FullyQualifiedErrorId)" }
+try { Write-Output 1 | Out-Null -InputObject } catch { "missing:$($_.FullyQualifiedErrorId)" }
+try { Write-Output 1 | Out-Null -InputObject x -InputObject y } catch { "repeat:$($_.FullyQualifiedErrorId)" }
+'after'
+""", [new("Output", "named:NamedParameterNotFound" + outNullCommandId),
+                new("Output", "position:PositionalParameterNotFound" + outNullCommandId),
+                new("Output", "missing:MissingArgument" + outNullCommandId),
+                new("Output", "repeat:ParameterAlreadyBound" + outNullCommandId), new("Output", "after")]),
+
+            ("Out-Null explicit InputObject conflicts with command pipeline input", """
+Write-Output 1,2 | Out-Null -InputObject 9 -ErrorAction SilentlyContinue -ErrorVariable e
+"$($e.Count)"
+foreach ($item in $e){ $item.FullyQualifiedErrorId }
+""", [new("Output", "2"), new("Output", "InputObjectNotBound" + outNullCommandId),
+                new("Output", "InputObjectNotBound" + outNullCommandId)]),
+
+            ("Out-Null nonfinal sink uses parameter binding", """
+try { Out-Null bare | Write-Output } catch { "one:$($_.FullyQualifiedErrorId)" }
+try { Out-Null first second | Write-Output } catch { "two:$($_.FullyQualifiedErrorId)" }
+try { Out-Null -Bad 1 | Write-Output } catch { "bad:$($_.FullyQualifiedErrorId)" }
+""", [new("Output", "one:PositionalParameterNotFound" + outNullCommandId),
+                new("Output", "two:PositionalParameterNotFound" + outNullCommandId),
+                new("Output", "bad:NamedParameterNotFound" + outNullCommandId)]),
+
+            ("Out-Null command output variable vs optimized expression input", """
+$v='old'; Write-Output 1 | Out-Null -OutVariable v
+"command=$($v.Count)/$v"
+$v='old'; 1,2 | Out-Null -OutVariable v
+"expression=$($v.Count)/$v"
+""", [new("Output", "command=0/"), new("Output", "expression=1/old")]),
+
+            ("Out-Null function shadowing", """
+function Out-Null { param($text) "custom:$text" }
+Out-Null 'value'
+1,2 | Out-Null 'pipe'
+""", [new("Output", "custom:value"), new("Output", "custom:pipe")]),
+
+            ("Out-Null command discovery", "(Get-Command Out-Null).Name", [new("Output", "Out-Null")]),
+
+            // The public PSWasm catalog identifies its built-in commands as BrowserCommand.
+            ("Out-Null PSWasm browser catalog command type", "(Get-Command Out-Null).CommandType",
+                [new("Output", "BrowserCommand")]),
+
             ("expression statements enumerate output arrays and grouped chains", """
 $a=@(1,2); $a
 (3,4)

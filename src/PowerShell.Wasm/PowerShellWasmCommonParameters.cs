@@ -81,20 +81,22 @@ internal sealed class PowerShellWasmCommonParameters
             return values;
         }
 
-        internal void ObserveError(object? record) => _errors?.Add(record);
+        // Common diagnostic variables observe nested writes even when the command redirects the record to $null.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L716-L725
+        internal void ObserveDiagnostic(string stream, object? value)
+        {
+            if (stream.Equals("Error", StringComparison.OrdinalIgnoreCase)) _errors?.Add(value);
+            else if (stream.Equals("Warning", StringComparison.OrdinalIgnoreCase)) _warnings?.Add(value);
+            else if (stream.Equals("Information", StringComparison.OrdinalIgnoreCase)) _information?.Add(value);
+        }
 
         internal object? ObserveOutput(object? record)
         {
-            if (PowerShellWasmExecutionContext.TryGetStreamRecord(record, out var streamName, out var value))
-            {
-                if (streamName.Equals("Information", StringComparison.OrdinalIgnoreCase)) _information?.Add(value);
-                if (streamName.Equals("Warning", StringComparison.OrdinalIgnoreCase)) _warnings?.Add(value);
-                return record;
-            }
+            if (PowerShellWasmExecutionContext.IsStreamRecord(record)) return record;
 
             // Native Pipe.Add collects OutVariable and updates PipelineVariable before delivering the success record.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/Pipe.cs#L393-L425
-            value = PowerShellWasmPipelineValue.Unwrap(record);
+            var value = PowerShellWasmPipelineValue.Unwrap(record);
             _output?.Add(value);
             if (!string.IsNullOrWhiteSpace(_pipelineVariable))
             {

@@ -1,0 +1,28 @@
+using PSWasm.Language;
+
+namespace PSWasm;
+
+// Browser representation of records written to the success pipe by MshCommandRuntime. Keep the
+// message and script-visible properties without importing the host, serialization or desktop engine.
+// https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs
+internal sealed class PowerShellWasmDiagnosticRecord(string typeName, string message)
+    : Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+{
+    internal string TypeName => "System.Management.Automation." + typeName;
+    public override string ToString() => message;
+
+    internal static PowerShellWasmDiagnosticRecord MessageRecord(string stream, string message) =>
+        new(stream + "Record", message) { ["Message"] = message };
+
+    internal static PowerShellWasmDiagnosticRecord Information(object? data, string[] tags, string source = "Write-Information") =>
+        new("InformationRecord", PowerShellWasmAstExecutor.ToInvariantString(data))
+        {
+            ["MessageData"] = data, ["Tags"] = tags, ["Source"] = source
+        };
+
+    // Write-Host wraps its printable message in HostInformationMessage and tags the InformationRecord for host display.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WriteConsoleCmdlet.cs#L103-L118
+    internal static PowerShellWasmDiagnosticRecord Host(string message) =>
+        Information(new PowerShellWasmDiagnosticRecord("HostInformationMessage", message) { ["Message"] = message },
+            ["PSHOST"], "Write-Host");
+}

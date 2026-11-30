@@ -1,4 +1,5 @@
 using PSWasm;
+using PSWasm.Language;
 
 internal static class SplatForwardingVerification
 {
@@ -24,11 +25,154 @@ function Show-Shape {
 function Show-Values { $args.Count; foreach ($item in $args) { if ($null -eq $item) { '<null>' } else { "$($item.GetType().Name):$item" } } }
 """ + "\n";
 
+    private static void VerifyMarkerAst()
+    {
+        var script = new PowerShellWasmRuntime().Parse("Write-Output -- -Name.part --");
+        if (script.Statements.Single() is not CommandStatementAst { Command: var call } ||
+            call.Parameters is not [{ Name: "-", Value: null } marker] ||
+            call.Arguments is not [{ Value: StringExpressionAst { Value: "-Name" } },
+                                   { Value: StringExpressionAst { Value: ".part" } },
+                                   { Value: StringExpressionAst { Value: "--" } }] ||
+            !(marker.SourceOrder < call.Arguments[0].SourceOrder && call.Arguments[0].SourceOrder < call.Arguments[1].SourceOrder &&
+              call.Arguments[1].SourceOrder < call.Arguments[2].SourceOrder))
+            throw new InvalidOperationException("The command AST lost the marker or the ordering of its positional arguments.");
+    }
+
     public static async ValueTask VerifyAsync()
     {
+        VerifyMarkerAst();
         // Native PowerShell 7.6.10 distinguishes retained parameter tokens from strings with identical text.
         var cases = new (string Name, string Script, string[] Expected)[]
         {
+            ("standalone marker and duplicate markers", Target + """
+Show-Call --
+Show-Call -- -- -Flag
+Show-Call -- -- --
+""", ["tag=<unset>|flag=False|extra=<>|bound=0", "tag=<-->|flag=False|extra=<-Flag>|bound=1",
+                "tag=<-->|flag=False|extra=<-->|bound=1"]),
+            ("bind preceding names and pass following names positionally", Target + """
+Show-Call -- -Tag red -Flag
+Show-Call -Flag -- -Tag red
+Show-Call -Tag red -- -Flag
+""", ["tag=<-Tag>|flag=False|extra=<red,-Flag>|bound=1", "tag=<-Tag>|flag=True|extra=<red>|bound=2",
+                "tag=<red>|flag=False|extra=<-Flag>|bound=1"]),
+            ("pending parameter crosses the marker", Target + """
+Show-Call -Tag -- -Flag
+Show-Call -Tag -- --
+try { Show-Call -Tag -- } catch { 'missing-tag-value' }
+""", ["tag=<-Flag>|flag=False|extra=<>|bound=1", "tag=<-->|flag=False|extra=<>|bound=1", "missing-tag-value"]),
+            ("colon name and value stay distinct after the marker", ValueTypes + """
+Show-Values -- -Tag:red -Flag:$false -Num:42 -Missing:$null
+""", ["8", "String:-Tag:", "String:red", "String:-Flag:", "Boolean:False", "String:-Num:", "Int32:42",
+                "String:-Missing:", "<null>"]),
+            ("detached colon and expression values", ValueTypes + """
+Show-Values -- -Name: (2+4) -Optional:
+Show-Values -- -Names:one,two
+""", ["3", "String:-Name:", "Int32:6", "String:-Optional:", "2", "String:-Names:", "Object[]:one two"]),
+            ("argument expression types after the marker", ValueTypes + """
+$n=4
+Show-Values -- -switch -1 3 4+5 (2+2) $n "v$n"
+""", ["7", "String:-switch", "String:-1", "Int32:3", "String:4+5", "Int32:4", "Int32:4", "String:v4"]),
+            ("quoted escaped and computed markers are data", Target + """
+$text='-'+'-'
+Show-Call '--' -Flag
+Show-Call "--" -Flag
+Show-Call `-- -Flag
+Show-Call -`- -Flag
+Show-Call $text -Flag
+Show-Call ('--') -Flag
+""", Enumerable.Repeat("tag=<-->|flag=True|extra=<>|bound=2", 6).ToArray()),
+            ("marker lookalikes remain positional text", Target + """
+Show-Call --Flag -Flag
+Show-Call --- -Flag
+Show-Call '--Tag' -Flag
+""", ["tag=<--Flag>|flag=True|extra=<>|bound=2", "tag=<--->|flag=True|extra=<>|bound=2",
+                "tag=<--Tag>|flag=True|extra=<>|bound=2"]),
+            ("recognized dash spellings terminate binding", Target + """
+Show-Call –– -Flag
+Show-Call —- -Flag
+Show-Call -― -Flag
+""", Enumerable.Repeat("tag=<-Flag>|flag=False|extra=<>|bound=1", 3).ToArray()),
+            ("marker demotes forwarded tokens at call site", Target + Relay + """
+Relay -- -Tag red -Flag
+Relay -Flag -- -Tag red
+""", ["tag=<-Tag>|flag=False|extra=<red,-Flag>|bound=1", "tag=<-Tag>|flag=True|extra=<red>|bound=2"]),
+            ("forwarded and literal parameter tokens stay distinguishable", Target + """
+function Send-Marked { Show-Call -- @args -Flag }
+Send-Marked -Tag red
+Send-Marked '--' -Flag
+""", ["tag=<red>|flag=False|extra=<-Flag>|bound=1", "tag=<-->|flag=True|extra=<-Flag>|bound=2"]),
+            ("mixed dictionary and array splats after marker", Target + """
+$named=@{Tag='map'}
+$seq='-Flag','tail'
+Show-Call -- @named @seq -Tag other
+Show-Call -- @seq
+""", ["tag=<map>|flag=False|extra=<-Flag,tail,-Tag,other>|bound=1", "tag=<-Flag>|flag=False|extra=<tail>|bound=1"]),
+            ("marker respects command and pipeline boundaries", Target + """
+Show-Call -- -Flag | ForEach-Object { $_ }; Show-Call -Flag
+Show-Call -- (Show-Call -Flag)
+""", ["tag=<-Flag>|flag=False|extra=<>|bound=1", "tag=<unset>|flag=True|extra=<>|bound=1",
+                "tag=<tag=<unset>|flag=True|extra=<>|bound=1>|flag=False|extra=<>|bound=1"]),
+            ("both call operators preserve argument-mode marker", Target + """
+& 'Show-Call' -- -Flag
+. Show-Call -- -Flag
+& {param($Name); "name=$Name|args=$($args -join ',')"} -- -Name x
+""", ["tag=<-Flag>|flag=False|extra=<>|bound=1", "tag=<-Flag>|flag=False|extra=<>|bound=1", "name=-Name|args=x"]),
+            ("explicit marker leaves command common parameters positional", Target + """
+Show-Call -- -ErrorAction Stop
+Show-Call -- -Verbose -Tag extra
+""", ["tag=<-ErrorAction>|flag=False|extra=<Stop>|bound=1", "tag=<-Verbose>|flag=False|extra=<-Tag,extra>|bound=1"]),
+            ("marker following splats and before named arrays", Target + """
+$named=@{Tag='from-map'}
+Show-Call @named -- -Flag
+$seq='--','-Flag'
+Show-Call @seq -Flag
+""", ["tag=<from-map>|flag=False|extra=<-Flag>|bound=1", "tag=<-->|flag=True|extra=<-Flag>|bound=2"]),
+            ("cmdlet receives named-looking input as positional values", """
+Write-Output -- -InputObject two
+Write-Output -- -NoEnumerate $true
+""", ["-InputObject", "two", "-NoEnumerate", "True"]),
+            ("parameter-like values retain spelling after the marker", ValueTypes + """
+$x=5
+Show-Values -- -Name:$x -Dash-Name --long:2 -Flag:$true
+""", ["6", "String:-Name:", "Int32:5", "String:-Dash-Name", "String:--long:2", "String:-Flag:", "Boolean:True"]),
+            ("marker combines with stream redirection", """
+Write-Output -- -ErrorAction Stop 2>&1
+""", ["-ErrorAction", "Stop"]),
+            ("delimiter and literal values preserve Unicode spelling", ValueTypes + """
+Show-Values —– –Name —flag:2 ―Keep ――
+""", ["5", "String:–Name", "String:—flag:", "Int32:2", "String:―Keep", "String:――"]),
+            ("adjacent parameter text and its following value", ValueTypes + """
+$x=5
+Show-Values -- -foo.bar -prefix$x -Label:one:two -Tag:-- -Note:
+""", ["8", "String:-foo", "String:.bar", "String:-prefix$x", "String:-Label:", "String:one:two", "String:-Tag:", "String:--", "String:-Note:"]),
+            ("parameter-shaped array elements before and after a marker", ValueTypes + """
+Show-Values a,-q
+Show-Values -- a,-q
+Show-Values a,-q:v
+Show-Values -- a,-q:v
+""", ["1", "Object[]:a -q", "1", "Object[]:a -q", "2", "Object[]:a -q:", "String:v", "2", "Object[]:a -q:",
+                "String:v"]),
+            ("attached expression and scriptblock delimiters and expression decrement", Target + """
+Show-Call --(1+2) -Flag
+function Use-Body($Body,[switch]$Flag) { & $Body; [bool]$Flag; $args }
+Use-Body --{ 'ok' } -Flag
+$n=4
+$n--
+$n
+--$n
+$n
+""", ["tag=<3>|flag=False|extra=<-Flag>|bound=1", "ok", "False", "-Flag", "3", "2"]),
+            ("embedded and quoted dash words retain binding", Target + """
+$x='suffix'
+Show-Call --$x -Flag
+Show-Call a-- -Flag
+Show-Call --'suffix' -Flag
+Show-Call —–"suffix" –Flag
+Show-Call 'hello'-- -Flag
+""", ["tag=<--suffix>|flag=True|extra=<>|bound=2", "tag=<a-->|flag=True|extra=<>|bound=2",
+                "tag=<--suffix>|flag=True|extra=<>|bound=2", "tag=<—–suffix>|flag=True|extra=<>|bound=2",
+                "tag=<hello>|flag=False|extra=<-Flag>|bound=1"]),
             ("genuine named and switch tokens", Target + Relay + """
 Relay -Flag -Tag red;
 Relay -t blue -Flag;
@@ -335,6 +479,25 @@ Relay -Tag red
         Console.WriteLine($"Splat forwarding scenarios: {cases.Length - failures.Count}/{cases.Length} passed.");
         if (failures.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, failures));
         await VerifyHostMapAsync();
+        await VerifyMarkerParseErrorsAsync();
+    }
+
+    private static async ValueTask VerifyMarkerParseErrorsAsync()
+    {
+        string[] invalidCalls = ["Write-Output -InputObject: -- -Flag", "Write-Output --,42", "Write-Output -- -Flag,42",
+            "Write-Output a,--", "Write-Output -- a,--"];
+        foreach (var call in invalidCalls)
+        {
+            var runtime = new PowerShellWasmRuntime();
+            await runtime.ExecuteAsync("$Guard = 'unchanged'");
+            try { await runtime.ExecuteAsync("$Guard = 'changed'\n" + call); }
+            catch (InvalidOperationException)
+            {
+                if ((await runtime.ExecuteAsync("$Guard")).Text == "unchanged") continue;
+                throw new InvalidOperationException($"Executed statements before rejecting '{call}'.");
+            }
+            throw new InvalidOperationException($"Accepted invalid argument syntax in '{call}'.");
+        }
     }
 
     private static async ValueTask VerifyHostMapAsync()

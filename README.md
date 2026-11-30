@@ -65,13 +65,13 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 ## Supported Scope
 
-The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, [splatting and argument forwarding](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#splatting), pipelines, stream output, and a limited set of .NET helpers. Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
+The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, [splatting and argument forwarding](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#splatting), pipelines, and a limited set of .NET helpers. You can send errors down the pipeline with `2>&1` or suppress their output with `2>$null`. See [output streams and redirection](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#write-commands-and-streams). Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
 
-Single-quoted strings stay literal; double-quoted strings expand variables and subexpressions. See [strings and command arguments](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#expandable-strings) for quoting, escapes, and argument boundaries.
+Single-quoted strings stay literal; double-quoted strings expand variables and subexpressions. Use `--` to pass a parameter name as positional text, as in `Write-Output -- -NoEnumerate`. See [strings and command arguments](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#expandable-strings) for quoting, escapes, and argument boundaries.
 
 Numeric literals include hexadecimal/binary notation, exponents, size multipliers, and typed suffixes. See [numeric literals](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#numeric-literals) for integer widths, decimal precision, and arbitrary-size integers.
 
-Use a split limit to keep the rest of a field intact. For example, `'key=a=b' -split '=',2` returns `key` and `a=b`. See the [operator examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#operators) for split options and range precedence.
+Use a split limit to keep the rest of a field intact. For example, `'key=a=b' -split '=',2` returns `key` and `a=b`. To compute replacement text for each regex match, pass a script block to `-replace` and read the match from `$_`. See the [operator examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#operators) and [regular expressions](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#regular-expressions).
 
 Use `[int]$Count = 1` to retain a variable's type across later assignments. See [typed variables](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#typed-variables) for conversion, arrays, scope, and assignment results. Compound and chained assignments can also capture output from a command, pipeline, or `if` statement. See the [assignment examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#member-and-index-assignment).
 

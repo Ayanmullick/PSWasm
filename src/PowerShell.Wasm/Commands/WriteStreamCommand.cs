@@ -15,6 +15,15 @@ internal sealed class WriteStreamCommand(string streamName, params string[] para
         {
             await context.ExecutionContext.WriteHostAsync(message, cancellationToken);
         }
+        else if (streamName.Equals("Information", StringComparison.OrdinalIgnoreCase))
+        {
+            var input = context.Arguments.Count > 0 ? context.Arguments : context.PipelineInput;
+            var data = context.Parameters.GetValueOrDefault("MessageData", context.Parameters.GetValueOrDefault("Message",
+                input.Count == 1 ? input[0] : message));
+            var tags = context.Parameters.TryGetValue("Tags", out var tagValue)
+                ? PowerShellWasmOutput.Enumerate(tagValue).Select(PowerShellWasmCommandUtilities.ToInvariantString).ToArray() : [];
+            await context.ExecutionContext.WriteStreamAsync(streamName, PowerShellWasmDiagnosticRecord.Information(data, tags), cancellationToken);
+        }
         else if (streamName.Equals("Progress", StringComparison.OrdinalIgnoreCase))
         {
             await context.ExecutionContext.WriteStreamAsync(streamName, FormatProgress(context, message), cancellationToken);

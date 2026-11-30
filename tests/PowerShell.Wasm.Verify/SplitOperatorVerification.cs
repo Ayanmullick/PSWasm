@@ -43,6 +43,41 @@ internal static class SplitOperatorVerification
             ("split: predicate_reverse", "('a,b,c' -split { $_ -eq ',' },-2) -join '|'", ["a,b|c"]),
             ("split: predicate_trace", "$global:seen=''; $parts='a,b,c' -split { $global:seen += [string]$args[1]; $_ -eq ',' },-2; $parts -join '|'; $global:seen", ["a,b|c", "43"]),
             ("split: predicate_scope", "$n=0; $parts='abc' -split { $n++; $args[1] -eq 1 }; $parts -join '|'; $n", ["a|c", "0"]),
+            ("split: predicate sees the invoking function parameter", """
+$delimiter = 'a'
+function Split-Text($delimiter) {
+    ('a,b,c' -split { $_ -ceq $delimiter }) -join '|'
+}
+Split-Text ','
+""", ["a|b|c"]),
+            ("split: predicate can call a function from the invoking scope", """
+function Split-Text($delimiter) {
+    function Test-Delimiter($value) { $value -ceq $delimiter }
+    ('x:y' -split { Test-Delimiter $_ }) -join '|'
+}
+Split-Text ':'
+""", ["x|y"]),
+            ("split: predicate shares mutable state and isolates local assignments", """
+function Split-Text($label) {
+    $state = @{ trace = '' }
+    $parts = 'ab' -split { $state.trace += "$label/$_;"; $label = 'callback'; $false }
+    $state.trace
+    $label
+    $parts -join '|'
+}
+Split-Text inner
+""", ["inner/a;inner/b;", "inner", "ab"]),
+            ("split: predicate inherits bound parameters until it declares its own", """
+function Split-Text($delimiter) {
+    $trace = @{ value = '' }
+    $null = 'ab' -split { $trace.value += "$($PSBoundParameters['delimiter'])/"; $false }
+    $trace.value
+    $trace.value = ''
+    $null = 'ab' -split { param($text, $index) $trace.value += "$($PSBoundParameters.Keys -join ','):$index/"; $false }
+    $trace.value
+}
+Split-Text z
+""", ["z/z/", "text,index:0/text,index:1/"]),
             ("split: predicate_count_one", "$global:seen=0; $parts='a,b' -split { $global:seen++; $true },1; $parts -join '|'; $global:seen", ["a,b", "0"]),
             ("split: predicate_binding", "('abc' -split {param($text,$i) ($text -eq 'abc') -and ($i -eq 1) -and ($_ -is [string]) }) -join '|'", ["a|c"]),
             ("split: predicate_input", "('abc' -split { $input.Count -eq 0 -and $_ -eq 'b' }) -join '|'", ["abc"]),

@@ -15,7 +15,7 @@ public sealed class PowerShellWasmExecutionContext
     private readonly List<object?> _errors = [];
     private readonly List<object?> _output = [];
     private OutputPort? _outputPort;
-    private ErrorObserver? _errorObserver;
+    private DiagnosticObserver? _diagnosticObserver;
     private VariableFrame? _scriptCallerFrame;
     private int _nextDomSessionId = 1;
     private int _nextDomEventRegistrationId = 1;
@@ -466,10 +466,10 @@ public sealed class PowerShellWasmExecutionContext
 
     // Throw accepts the original error/exception, or creates a RuntimeException for the converted value.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L2079-L2120
-    internal Exception CreateThrowException(string message)
+    internal Exception CreateRuntimeException(string message, string? errorId = null)
     {
         var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.Runtime, message);
-        CreateErrorRecord(error, "RuntimeException", message, "RuntimeException");
+        CreateErrorRecord(error, "RuntimeException", errorId ?? message, "RuntimeException");
         return error;
     }
 
@@ -514,7 +514,9 @@ public sealed class PowerShellWasmExecutionContext
         preference = GetPreferenceValue("InformationPreference", "SilentlyContinue");
         var message = Convert.ToString(PowerShellWasmOutput.AsNull(value), CultureInfo.InvariantCulture) ?? string.Empty;
         var visible = !preference.Equals("Ignore", StringComparison.OrdinalIgnoreCase);
-        return new PowerShellWasmStreamRecord("Information", message, visible);
+        var diagnostic = PowerShellWasmDiagnosticRecord.Host(message);
+        NotifyDiagnostic("Information", diagnostic);
+        return new PowerShellWasmStreamRecord("Information", message, visible, diagnostic);
     }
 
     public void WriteStream(string streamName, object? value)
@@ -546,6 +548,14 @@ public sealed class PowerShellWasmExecutionContext
         if (value is null) return null;
         var preferenceName = GetStreamPreferenceName(streamName);
         preference = preferenceName is null ? "Continue" : GetPreferenceValue(preferenceName, "Continue");
+        var diagnostic = value as PowerShellWasmDiagnosticRecord;
+        if (HasCommonStreamVariable(streamName))
+        {
+            diagnostic ??= streamName.Equals("Information", StringComparison.OrdinalIgnoreCase)
+                ? PowerShellWasmDiagnosticRecord.Information(value, [])
+                : PowerShellWasmDiagnosticRecord.MessageRecord("Warning", PowerShellWasmAstExecutor.ToInvariantString(value));
+            NotifyDiagnostic(streamName, diagnostic);
+        }
         if (preference.Equals("Ignore", StringComparison.OrdinalIgnoreCase))
         {
             if (streamName.Equals("Error", StringComparison.OrdinalIgnoreCase))
@@ -562,12 +572,18 @@ public sealed class PowerShellWasmExecutionContext
                 RecordError(value);
             }
 
+            // Information records are delivered to an explicitly redirected pipe even under SilentlyContinue.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L748-L769
+            if (streamName == "Information")
+                return new(streamName, value, IsVisible: false,
+                    diagnostic ?? PowerShellWasmDiagnosticRecord.Information(value, []), MergeWhenSilent: true);
             return HasCommonStreamVariable(streamName) ? new PowerShellWasmStreamRecord(streamName, value, IsVisible: false) : null;
         }
 
         if (streamName.Equals("Error", StringComparison.OrdinalIgnoreCase))
         {
             var errorRecord = RecordError(value);
+            diagnostic = errorRecord;
             if (IsStoppingPreference(preference))
             {
                 // A caught ActionPreferenceStop exposes the original error once, without writing it to the error pipe.
@@ -580,7 +596,8 @@ public sealed class PowerShellWasmExecutionContext
             }
         }
 
-        return new PowerShellWasmStreamRecord(streamName, value is PipelineBindingError binding ? binding.Message : value);
+        return new PowerShellWasmStreamRecord(streamName, value is PipelineBindingError binding ? binding.Message : value,
+            Diagnostic: diagnostic);
     }
 
     private static void ThrowForStoppingPreference(string preference, string? preferenceName, object? value)
@@ -688,18 +705,35 @@ public sealed class PowerShellWasmExecutionContext
 
     internal static bool IsStreamRecord(object? value) => PowerShellWasmPipelineValue.Unwrap(value) is PowerShellWasmStreamRecord;
 
-    internal static bool TryGetStreamRecord(object? value, out string streamName, out object? streamValue)
+    internal static bool TryMergeStream(object? value, MergedStreams streams, out object? success, out bool information)
     {
-        if (PowerShellWasmPipelineValue.Unwrap(value) is PowerShellWasmStreamRecord stream)
-        {
-            streamName = stream.StreamName;
-            streamValue = stream.Value;
-            return true;
-        }
-        streamName = string.Empty;
-        streamValue = null;
-        return false;
+        success = null;
+        information = false;
+        if (streams == MergedStreams.None || PowerShellWasmPipelineValue.Unwrap(value) is not PowerShellWasmStreamRecord record ||
+            !(record.IsVisible || record.MergeWhenSilent)) return false;
+        var stream = GetRedirectableStream(record);
+        if ((streams & stream) == 0) return false;
+        information = stream == MergedStreams.Information;
+        var message = Convert.ToString(record.Value, CultureInfo.InvariantCulture) ?? string.Empty;
+        var diagnostic = record.Diagnostic ?? (information ? PowerShellWasmDiagnosticRecord.Information(record.Value, [])
+            : PowerShellWasmDiagnosticRecord.MessageRecord(record.StreamName, message));
+        success = PowerShellWasmPipelineValue.Wrap(diagnostic, PowerShellWasmPipelineValue.GetVariables(value));
+        return true;
     }
+
+    internal static bool IsStreamSuppressed(object? value, MergedStreams streams)
+    {
+        if (streams == MergedStreams.None) return false;
+        var stream = PowerShellWasmPipelineValue.Unwrap(value) is PowerShellWasmStreamRecord record
+            ? GetRedirectableStream(record) : MergedStreams.Success;
+        return (streams & stream) != 0;
+    }
+
+    private static MergedStreams GetRedirectableStream(PowerShellWasmStreamRecord record) => record.StreamName switch
+    {
+        "Error" => MergedStreams.Error, "Warning" => MergedStreams.Warning, "Verbose" => MergedStreams.Verbose,
+        "Debug" => MergedStreams.Debug, "Information" => MergedStreams.Information, _ => MergedStreams.None
+    };
 
     internal IReadOnlyList<object?> GetCapturedOutput(IEnumerable<object?> output) =>
         output.Select(PowerShellWasmPipelineValue.Unwrap)
@@ -798,7 +832,7 @@ public sealed class PowerShellWasmExecutionContext
             _ => null
         };
 
-    private Dictionary<string, object?> RecordError(object? value)
+    private PowerShellWasmDiagnosticRecord RecordError(object? value)
     {
         MarkPipelineFailed();
         var message = Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
@@ -815,13 +849,13 @@ public sealed class PowerShellWasmExecutionContext
     {
         _errors.Insert(0, record);
         SetVariable("StackTrace", stackTrace);
-        for (var observer = _errorObserver; observer is not null; observer = observer.Parent) observer.Observe(record);
+        NotifyDiagnostic("Error", record);
     }
 
     // Behavioral guidance: ErrorRecord.Exception.Message in PowerShell's ErrorPackage.cs.
     // https://github.com/PowerShell/PowerShell/blob/v7.5.2/src/System.Management.Automation/engine/ErrorPackage.cs
     // Expose a small data descriptor, not a reflected CLR exception; retain Message for existing browser consumers.
-    private Dictionary<string, object?> CreateErrorRecord(Exception error, string exception, string fullyQualifiedErrorId,
+    private PowerShellWasmDiagnosticRecord CreateErrorRecord(Exception error, string exception, string fullyQualifiedErrorId,
         string? exceptionThrowId = null)
     {
         var descriptor = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
@@ -829,7 +863,7 @@ public sealed class PowerShellWasmExecutionContext
             ["Message"] = error.Message, ["TypeName"] = exception
         };
         PowerShellWasmExceptionTypes.RegisterDescriptor(descriptor, PowerShellWasmExceptionTypes.DisplayType(error));
-        var record = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        var record = new PowerShellWasmDiagnosticRecord("ErrorRecord", error.Message)
         {
             ["Message"] = error.Message,
             ["Exception"] = descriptor,
@@ -862,7 +896,7 @@ public sealed class PowerShellWasmExecutionContext
     // A suspended producer retains its frames and output port while a downstream command resumes its caller.
     // Behavioral guidance: PowerShell's Pipe and command processor lifecycle; this adaptation is awaited and single-threaded.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/Pipe.cs
-    internal Activation CaptureActivation() => new(_frame, _outputPort, _errorObserver, _scriptCallerFrame, _pipelineStatus);
+    internal Activation CaptureActivation() => new(_frame, _outputPort, _diagnosticObserver, _scriptCallerFrame, _pipelineStatus);
 
     internal VariableFrame CurrentFrame => _frame;
 
@@ -878,14 +912,14 @@ public sealed class PowerShellWasmExecutionContext
         var previous = CaptureActivation();
         _frame = activation.Frame;
         _outputPort = activation.Output;
-        _errorObserver = activation.Errors;
+        _diagnosticObserver = activation.Diagnostics;
         _scriptCallerFrame = activation.ScriptCallerFrame;
         _pipelineStatus = activation.Status;
         return new ActionScope(() =>
         {
             _frame = previous.Frame;
             _outputPort = previous.Output;
-            _errorObserver = previous.Errors;
+            _diagnosticObserver = previous.Diagnostics;
             _scriptCallerFrame = previous.ScriptCallerFrame;
             _pipelineStatus = previous.Status;
         });
@@ -905,11 +939,16 @@ public sealed class PowerShellWasmExecutionContext
         return new ActionScope(() => _frame = previous);
     }
 
-    internal IDisposable ObserveErrors(Action<object?> observe)
+    internal IDisposable ObserveDiagnostics(Action<string, object?> observe)
     {
-        var previous = _errorObserver;
-        _errorObserver = new ErrorObserver(previous, observe);
-        return new ActionScope(() => _errorObserver = previous);
+        var previous = _diagnosticObserver;
+        _diagnosticObserver = new DiagnosticObserver(previous, observe);
+        return new ActionScope(() => _diagnosticObserver = previous);
+    }
+
+    private void NotifyDiagnostic(string stream, object? value)
+    {
+        for (var observer = _diagnosticObserver; observer is not null; observer = observer.Parent) observer.Observe(stream, value);
     }
 
     internal void SetVariable(Activation activation, string name, object? value)
@@ -1056,6 +1095,7 @@ public sealed class PowerShellWasmExecutionContext
             null => string.Empty,
             PowerShellWasmPipelineValue pipelineValue => FormatOutput(pipelineValue.Value),
             PowerShellWasmStreamRecord stream => FormatOutput(stream.Value),
+            PowerShellWasmDiagnosticRecord diagnostic => diagnostic.ToString(),
             // Native default numeric display uses the same precision as language string conversion.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/LanguagePrimitives.cs#L309-L310
             double number => number.ToString("G15", CultureInfo.InvariantCulture),
@@ -1100,7 +1140,8 @@ public sealed class PowerShellWasmExecutionContext
     private static string JoinHashtableCells(string name, string value, int nameWidth, int valueWidth) =>
         $"{name.PadRight(nameWidth)}  {value.PadRight(valueWidth)}".TrimEnd();
 
-    private sealed record PowerShellWasmStreamRecord(string StreamName, object? Value, bool IsVisible = true);
+    private sealed record PowerShellWasmStreamRecord(string StreamName, object? Value, bool IsVisible = true,
+        PowerShellWasmDiagnosticRecord? Diagnostic = null, bool MergeWhenSilent = false);
 
     internal sealed class VariableFrame(VariableFrame? parent, bool isOverlay)
     {
@@ -1130,13 +1171,13 @@ public sealed class PowerShellWasmExecutionContext
 
     internal sealed record OutputPort(OutputPort? Parent, List<object?>? Output, bool CaptureStreams,
         Func<object?, CancellationToken, ValueTask>? Route);
-    internal sealed record ErrorObserver(ErrorObserver? Parent, Action<object?> Observe);
+    internal sealed record DiagnosticObserver(DiagnosticObserver? Parent, Action<string, object?> Observe);
     internal sealed class PipelineStatus
     {
         internal bool Failed { get; set; }
     }
 
-    internal sealed record Activation(VariableFrame Frame, OutputPort? Output, ErrorObserver? Errors,
+    internal sealed record Activation(VariableFrame Frame, OutputPort? Output, DiagnosticObserver? Diagnostics,
         VariableFrame? ScriptCallerFrame, PipelineStatus? Status);
     private sealed class OutputScope(PowerShellWasmExecutionContext context, OutputPort? previous) : IDisposable
     {

@@ -287,6 +287,7 @@ internal sealed class PowerShellWasmVariableAnalysis
             case SettableCompoundAssignmentExpressionAst e: Expression(e.Value); Target(e.Target); break;
             case ParallelAssignmentExpressionAst e: Expression(e.Value); foreach (var name in e.VariableNames) Write(name); break;
             case ParenthesizedExpressionAst e: Expression(e.Expression); break;
+            case RedirectedExpressionAst e: Expression(e.Expression); break;
             case StatementExpressionAst e: Statement(e.Statement); break;
             case ScriptExpressionAst e: Script(e.Script); break;
             case ArraySubexpressionAst e: Script(e.Script); break;

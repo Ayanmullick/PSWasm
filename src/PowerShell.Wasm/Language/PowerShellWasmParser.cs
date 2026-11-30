@@ -14,10 +14,11 @@ public sealed class PowerShellWasmParser
     internal ScriptAst Parse(string script, bool insideCatch, bool insideFinally = false, bool allowNamedBlocks = false)
     {
         var genericMemberCommentOffsets = new HashSet<int>();
+        var memberRedirections = new HashSet<int>();
         while (true)
         {
             IReadOnlyList<PowerShellWasmToken> tokens = PowerShellWasmTokenizer.Tokenize(script,
-                simpleMemberContext: false, genericMemberCommentOffsets)
+                simpleMemberContext: false, genericMemberCommentOffsets, memberRedirections)
                 .Select(token => token with { SourceScript = script }).ToArray();
             if (insideCatch) tokens = MarkInsideCatch(tokens);
             if (insideFinally) tokens = MarkInsideFinally(tokens, true);
@@ -26,6 +27,10 @@ public sealed class PowerShellWasmParser
             {
                 // Re-scan with generic argument rules only after the parser established that context. Each
                 // retry resolves a new source position; malformed member comments remain ordinary parse errors.
+            }
+            catch (MemberRedirectionException retry) when (memberRedirections.Add(retry.Offset))
+            {
+                // In $obj.Name>$null, member-name scanning ends at >. In a generic word the same character is literal.
             }
         }
     }
@@ -36,6 +41,11 @@ public sealed class PowerShellWasmParser
     private sealed class GenericMemberCommentException(int offset) : Exception
     {
         public int Offset { get; } = offset;
+    }
+
+    private sealed class MemberRedirectionException(int offset) : Exception
+    {
+        internal int Offset { get; } = offset;
     }
 
     private static void RequireGenericCommentToken(PowerShellWasmToken token)
@@ -1309,7 +1319,7 @@ public sealed class PowerShellWasmParser
         }
 
         // Argument scanning may split an embedded @(...)/@{...} into a literal @ and a new expression.
-        tokens = tokens.ToList();
+        tokens = ReadCommandRedirections(tokens, out var mergedStreams, out var suppressedStreams);
         var parameters = new List<CommandParameterAst>();
         var arguments = new List<CommandArgumentAst>();
         var position = 1;
@@ -1334,16 +1344,36 @@ public sealed class PowerShellWasmParser
                 : GetBareCommandTokenText(fragment);
         }
 
+        var sawEndOfParameters = false;
         while (position < tokens.Count)
         {
             var sourceOrder = position;
-            if (tokens[position].Kind == PowerShellWasmTokenKind.Parameter && tokens[position].HasLeadingWhitespace &&
+            // CommandRule treats only the first bare -- as syntax. PipelineOps discards that marker for
+            // PowerShell commands; splats and other expressions retain their ordinary evaluation and binding.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L6527-L6553
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L176-L201
+            if (IsEndOfParameters(tokens[position]))
+            {
+                if (sawEndOfParameters)
+                    arguments.Add(new(new StringExpressionAst(tokens[position].Text, false)) { SourceOrder = sourceOrder });
+                else
+                    parameters.Add(new("-", null) { SourceOrder = sourceOrder });
+                sawEndOfParameters = true;
+                position++;
+                continue;
+            }
+            if (sawEndOfParameters && TryReadLiteralParameter(tokens, ref position, out var literal))
+            {
+                arguments.Add(new(new StringExpressionAst(literal.Text, false)) { SourceOrder = sourceOrder });
+                continue;
+            }
+            if (!sawEndOfParameters && tokens[position].Kind == PowerShellWasmTokenKind.Parameter && tokens[position].HasLeadingWhitespace &&
                 !HasQuotedSuffix(tokens, position))
             {
                 var name = tokens[position++].Text;
                 var inline = position < tokens.Count && tokens[position].Kind == PowerShellWasmTokenKind.Colon;
                 if (inline) position++;
-                if (position >= tokens.Count || tokens[position].Kind == PowerShellWasmTokenKind.Parameter
+                if (position >= tokens.Count || tokens[position].Kind == PowerShellWasmTokenKind.Parameter || IsEndOfParameters(tokens[position])
                     || IsSplatStart(tokens, position) || IsOperatorParameter(tokens, position))
                 {
                     if (inline) throw new InvalidOperationException($"Expected a value after '-{name}:'.");
@@ -1357,7 +1387,7 @@ public sealed class PowerShellWasmParser
                 continue;
             }
 
-            if (TryReadOperatorParameter(tokens, ref position, out var operatorParameter))
+            if (!sawEndOfParameters && TryReadOperatorParameter(tokens, ref position, out var operatorParameter))
             {
                 parameters.Add(operatorParameter with { SourceOrder = sourceOrder });
                 continue;
@@ -1377,7 +1407,100 @@ public sealed class PowerShellWasmParser
                 { SourceOrder = sourceOrder });
         }
 
-        return new CommandAst(commandName, parameters, arguments);
+        return new CommandAst(commandName, parameters, arguments) { MergedStreams = mergedStreams, SuppressedStreams = suppressedStreams };
+    }
+
+    // Native redirections belong to the command, separately from arguments and parameter binding.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L6205-L6263
+    // Only a literal null variable can serve as an output destination in the browser.
+    private static List<PowerShellWasmToken> ReadCommandRedirections(IReadOnlyList<PowerShellWasmToken> tokens, out MergedStreams merged,
+        out MergedStreams suppressed, bool expression = false)
+    {
+        var result = new List<PowerShellWasmToken>(tokens.Count);
+        var depth = 0;
+        var sawAll = false;
+        var sawEndOfParameters = false;
+        var individual = MergedStreams.None;
+        merged = suppressed = MergedStreams.None;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            if (depth == 0 && (token.Kind == PowerShellWasmTokenKind.Redirection || expression && IsAttachedOutputOperator(token)))
+            {
+                var op = token.Text;
+                // In expression mode the digit in 1+2>$null is an operand. In command mode 2> selects the error stream.
+                if (expression && op[0] is >= '1' and <= '6' && op.EndsWith('>') && ExpectsExpressionOperand(result))
+                {
+                    result.Add(token with { Kind = PowerShellWasmTokenKind.Number, Text = op[..1], Length = 1 });
+                    op = op[1..];
+                }
+                var stream = op[0] switch
+                {
+                    '>' or '1' => MergedStreams.Success, '2' => MergedStreams.Error, '3' => MergedStreams.Warning,
+                    '4' => MergedStreams.Verbose, '5' => MergedStreams.Debug, '6' => MergedStreams.Information,
+                    '*' => MergedStreams.All, _ => throw new InvalidOperationException($"Unsupported redirection '{op}'.")
+                };
+                if (result.Count > 0 && result[^1].Kind == PowerShellWasmTokenKind.Comma)
+                    throw new InvalidOperationException("Missing expression before redirection.");
+                if (!sawEndOfParameters && result.Count >= 2 && result[^1].Kind == PowerShellWasmTokenKind.Colon &&
+                    result[^2].Kind == PowerShellWasmTokenKind.Parameter && Contiguous(result[^2], result[^1]))
+                    throw new InvalidOperationException("Expected a parameter argument before redirection.");
+                if (stream == MergedStreams.All ? sawAll : (individual & stream) != 0)
+                    throw new InvalidOperationException($"Stream already redirected: {token.Text}.");
+                if (stream == MergedStreams.All) sawAll = true;
+                else individual |= stream;
+                if (op.EndsWith('>'))
+                {
+                    if (++i >= tokens.Count || !IsLiteralNullDestination(tokens[i]))
+                        throw new InvalidOperationException($"Redirection '{op}' requires the literal $null destination in the browser.");
+                    suppressed |= stream == MergedStreams.All ? stream | MergedStreams.Success : stream;
+                }
+                else if (stream != MergedStreams.Success && op.EndsWith(">&1", StringComparison.Ordinal))
+                    merged |= stream;
+                else
+                    throw new InvalidOperationException($"Unsupported stream merge '{op}'.");
+                if (CurrentKind(tokens, i + 1) == PowerShellWasmTokenKind.Comma)
+                    throw new InvalidOperationException("Unexpected comma after redirection.");
+                continue;
+            }
+            if (expression && (sawAll || individual != MergedStreams.None))
+                throw new InvalidOperationException("Unexpected token after expression redirection.");
+            if (!expression && depth == 0 && IsEndOfParameters(token)) sawEndOfParameters = true;
+            result.Add(token);
+            UpdateDepth(token, ref depth);
+        }
+        return result;
+    }
+
+    // A > attached to a variable or number can also be part of a generic command argument (for example, Write-Output $x>y).
+    private static bool IsAttachedOutputOperator(PowerShellWasmToken token) =>
+        token.Kind == PowerShellWasmTokenKind.Identifier && !token.IsEscapedText && token.Text is ">" or ">>";
+
+    private static bool ExpectsExpressionOperand(List<PowerShellWasmToken> tokens)
+    {
+        var index = tokens.Count - 1;
+        // A type constraint can precede another constraint or an operand. An index follows an existing operand.
+        while (index >= 0 && tokens[index].Kind == PowerShellWasmTokenKind.RBracket)
+        {
+            var depth = 1;
+            while (--index >= 0 && depth != 0)
+            {
+                if (tokens[index].Kind == PowerShellWasmTokenKind.LBracket) depth--;
+                else if (tokens[index].Kind == PowerShellWasmTokenKind.RBracket) depth++;
+            }
+        }
+        return index < 0 || tokens[index].Kind.IsBinaryOperator() || tokens[index].Kind.IsUnaryOperator() ||
+            tokens[index].Kind == PowerShellWasmTokenKind.Comma;
+    }
+
+    private static bool IsLiteralNullDestination(PowerShellWasmToken token)
+    {
+        if (token.Kind != PowerShellWasmTokenKind.Variable || !token.Text.Equals("null", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // Argument mode reads $null.txt, $null/path, and even $null<#text#> as more than the null variable.
+        var end = token.Offset + token.Length;
+        return token.SourceScript is not { } source || end == source.Length || char.IsWhiteSpace(source[end]) ||
+            source[end] is ';' or '|' or '&' or '(' or ')' or '{' or '}' or ',';
     }
 
     private static bool TryReadOperatorParameter(
@@ -1393,7 +1516,7 @@ public sealed class PowerShellWasmParser
 
         position++;
         if (position >= tokens.Count ||
-            tokens[position].Kind == PowerShellWasmTokenKind.Parameter ||
+            tokens[position].Kind == PowerShellWasmTokenKind.Parameter || IsEndOfParameters(tokens[position]) ||
             IsSplatStart(tokens, position) ||
             IsOperatorParameter(tokens, position))
         {
@@ -1408,6 +1531,53 @@ public sealed class PowerShellWasmParser
 
     private static bool IsOperatorParameter(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
         position < tokens.Count && !HasQuotedSuffix(tokens, position) && TryGetOperatorParameterName(tokens[position].Kind, out _);
+
+    // CheckOperatorInCommandMode leaves a dash pair in a larger word (e.g. --flag) as argument text.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L3340-L3360
+    private static bool IsEndOfParameters(PowerShellWasmToken token)
+    {
+        if (token.Kind != PowerShellWasmTokenKind.MinusMinus || token.SourceScript is not { } script) return false;
+        var end = token.Offset + token.Length;
+        return end == script.Length || char.IsWhiteSpace(script[end]) || script[end] is '\0' or '&' or '(' or ')' or ',' or ';' or '{' or '|' or '}';
+    }
+
+    // ScanParameter includes a trailing colon in the spelling, stops at a dot, and treats embedded dollars
+    // literally. Quotes instead make the whole word a normal expandable command argument.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L3184-L3327
+    private static bool TryReadLiteralParameter(IReadOnlyList<PowerShellWasmToken> tokens, ref int position, out PowerShellWasmToken literal)
+    {
+        literal = default;
+        var first = tokens[position];
+        if (first.SourceScript is not { } script || tokens is not List<PowerShellWasmToken> mutable ||
+            !PowerShellWasmNumericLiteral.IsDash(script[first.Offset]) || first.Offset + 1 >= script.Length) return false;
+        var start = first.Offset;
+        var end = start + 1;
+        if (!char.IsLetter(script[end]) && script[end] is not ('_' or '?')) return false;
+        while (end < script.Length)
+        {
+            var ch = script[end];
+            if (char.IsWhiteSpace(ch) || ch is '\0' or '{' or '}' or '(' or ')' or ';' or ',' or '|' or '&' or '.' or '[') break;
+            if (PowerShellWasmTokenizer.IsQuote(ch)) return false;
+            end++;
+            if (ch == ':') break;
+        }
+        literal = first with { Kind = PowerShellWasmTokenKind.StringLiteral, Text = script[start..end], Length = end - start };
+        while (position < tokens.Count && tokens[position].Offset < end)
+        {
+            var token = tokens[position];
+            var tokenEnd = token.Offset + token.Length;
+            if (tokenEnd <= end) { position++; continue; }
+
+            // The shared expression tokenizer can put the start of the next argument inside this token (-p.suffix).
+            var tail = PowerShellWasmTokenizer.Tokenize(script[end..tokenEnd])
+                .Where(t => t.Kind != PowerShellWasmTokenKind.EndOfInput)
+                .Select(t => t with { Offset = end + t.Offset, SourceScript = script, IsInCatch = token.IsInCatch, IsInFinally = token.IsInFinally });
+            mutable[position++] = token with { Length = end - token.Offset, Text = script[token.Offset..end] };
+            mutable.InsertRange(position, tail);
+            break;
+        }
+        return true;
+    }
 
     private static bool HasQuotedSuffix(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
         position + 1 < tokens.Count && Contiguous(tokens[position], tokens[position + 1]) &&
@@ -1457,12 +1627,13 @@ public sealed class PowerShellWasmParser
         while (position < tokens.Count && tokens[position].Kind == PowerShellWasmTokenKind.Comma)
         {
             result.Add(tokens[position++]);
-            if (position >= tokens.Count || tokens[position].Kind == PowerShellWasmTokenKind.Parameter)
+            if (position >= tokens.Count || IsEndOfParameters(tokens[position]))
             {
                 throw new InvalidOperationException("Expected a command argument after ','.");
             }
 
-            result.AddRange(ReadSingleCommandArgument(tokens, ref position));
+            if (TryReadLiteralParameter(tokens, ref position, out var literal)) result.Add(literal);
+            else result.AddRange(ReadSingleCommandArgument(tokens, ref position));
         }
 
         return result;
@@ -1829,11 +2000,12 @@ public sealed class PowerShellWasmParser
             IsExpressionMemberContinuation(tokens, start, position)) return false;
         return previous.HasValue &&
             next.HasValue &&
-            CanEndStatementBeforeNewLine(previous.Value.Kind) &&
-            CanStartStatementAfterNewLine(next.Value.Kind);
+            CanStartStatementAfterNewLine(next.Value.Kind) &&
+            (CanEndStatementBeforeNewLine(previous.Value.Kind) ||
+                IsCommandArgumentAtLineEnd(tokens, start, position, previous.Value.Kind));
     }
 
-    private static bool IsExpressionMemberContinuation(IReadOnlyList<PowerShellWasmToken> tokens, int start, int position)
+    private static int CurrentPipelineElementStart(IReadOnlyList<PowerShellWasmToken> tokens, int start, int position)
     {
         if (IsKeyword(tokens, start, "return") || IsKeyword(tokens, start, "throw")) start++;
         var expressionStart = start;
@@ -1849,6 +2021,22 @@ public sealed class PowerShellWasmParser
             UpdateDepth(tokens[index], ref depth);
         }
         while (expressionStart < position && tokens[expressionStart].Kind == PowerShellWasmTokenKind.NewLine) expressionStart++;
+        return expressionStart;
+    }
+
+    // In argument mode an operator spelling or parameter colon does not continue a command onto the next line.
+    private static bool IsCommandArgumentAtLineEnd(IReadOnlyList<PowerShellWasmToken> tokens, int start, int position,
+        PowerShellWasmTokenKind kind)
+    {
+        if (kind is not (PowerShellWasmTokenKind.Colon or PowerShellWasmTokenKind.Question or PowerShellWasmTokenKind.DoubleColon) &&
+            !kind.IsBinaryOperator()) return false;
+        var element = CurrentPipelineElementStart(tokens, start, position);
+        return element < position && IsCommandNameToken(tokens[element]);
+    }
+
+    private static bool IsExpressionMemberContinuation(IReadOnlyList<PowerShellWasmToken> tokens, int start, int position)
+    {
+        var expressionStart = CurrentPipelineElementStart(tokens, start, position);
         if (expressionStart < position && IsCommandNameToken(tokens[expressionStart]) &&
             PreviousSignificantToken(tokens, position)?.Kind == PowerShellWasmTokenKind.QuestionDot)
         {
@@ -2542,6 +2730,16 @@ public sealed class PowerShellWasmParser
 
         public ExpressionAst Parse(bool requireComplete = false)
         {
+            if (tokens.Any(t => t.Kind == PowerShellWasmTokenKind.Redirection || IsAttachedOutputOperator(t)))
+            {
+                var expressionTokens = ReadCommandRedirections(tokens, out var streams, out var suppressed, expression: true);
+                if ((streams | suppressed) != MergedStreams.None)
+                {
+                    if (expressionTokens.Count == 0)
+                        throw new InvalidOperationException("Expected an expression before redirection.");
+                    return new RedirectedExpressionAst(new ExpressionParser(expressionTokens).Parse(requireComplete: true), streams, suppressed);
+                }
+            }
             _requireComplete = requireComplete;
             if (tokens.Count == 0)
             {
@@ -3010,7 +3208,7 @@ public sealed class PowerShellWasmParser
         {
             var original = Current;
             if (original.Kind != PowerShellWasmTokenKind.Identifier ||
-                !original.Text.Contains('?') && !original.Text.Contains("<#", StringComparison.Ordinal)) return;
+                !original.Text.Contains('?') && !original.Text.Contains('>') && !original.Text.Contains("<#", StringComparison.Ordinal)) return;
             var prefixLength = preserveLeadingDot ? 0 : 1;
             var normalized = PowerShellWasmTokenizer.Tokenize((preserveLeadingDot ? "" : ".") + original.Text, simpleMemberContext: true)
                 .Where(static token => token.Kind != PowerShellWasmTokenKind.EndOfInput)
@@ -3021,6 +3219,8 @@ public sealed class PowerShellWasmParser
                     IsInCatch = original.IsInCatch,
                     IsInFinally = original.IsInFinally
                 }).ToArray();
+            foreach (var token in normalized)
+                if (token.Kind == PowerShellWasmTokenKind.Redirection) throw new MemberRedirectionException(token.Offset);
             normalized[0] = normalized[0] with
             {
                 Text = normalized[0].Text[prefixLength..],

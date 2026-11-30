@@ -153,7 +153,18 @@ public sealed record CommandPipelineElementAst(CommandAst Command) : PipelineEle
 public sealed record CommandAst(
     string Name,
     IReadOnlyList<CommandParameterAst> Parameters,
-    IReadOnlyList<CommandArgumentAst> Arguments) : PowerShellWasmAst;
+    IReadOnlyList<CommandArgumentAst> Arguments) : PowerShellWasmAst
+{
+    internal MergedStreams MergedStreams { get; init; }
+    internal MergedStreams SuppressedStreams { get; init; }
+}
+
+[Flags]
+internal enum MergedStreams
+{
+    None = 0, Error = 1, Warning = 2, Verbose = 4, Debug = 8, Information = 16, Success = 32,
+    All = Error | Warning | Verbose | Debug | Information
+}
 
 public sealed record CommandParameterAst(string Name, ExpressionAst? Value) : PowerShellWasmAst
 {
@@ -224,6 +235,8 @@ public sealed record ScriptBlockExpressionAst(ScriptAst Body) : ExpressionAst
 }
 
 public sealed record ParenthesizedExpressionAst(ExpressionAst Expression) : ExpressionAst;
+
+internal sealed record RedirectedExpressionAst(ExpressionAst Expression, MergedStreams Streams, MergedStreams SuppressedStreams) : ExpressionAst;
 
 public sealed record StatementExpressionAst(StatementAst Statement) : ExpressionAst;
 

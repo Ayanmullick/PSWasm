@@ -52,6 +52,7 @@ internal static class PowerShellWasmCommandUtilities
         {
             null => false,
             bool boolValue => boolValue,
+            System.Text.RegularExpressions.RegexOptions options => options != System.Text.RegularExpressions.RegexOptions.None,
             byte or sbyte or short or ushort or int or uint or long or ulong or float or double =>
                 Convert.ToDouble(value, CultureInfo.InvariantCulture) != 0,
             decimal decimalValue => decimalValue != 0,

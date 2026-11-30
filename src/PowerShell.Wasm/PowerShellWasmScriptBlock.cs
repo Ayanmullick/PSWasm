@@ -2,7 +2,7 @@ using PSWasm.Language;
 
 namespace PSWasm;
 
-internal enum PowerShellWasmScriptBlockInvocation { Host, Pipeline, PipelineBeginEnd, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate }
+internal enum PowerShellWasmScriptBlockInvocation { Host, Pipeline, PipelineBeginEnd, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate, ReplaceEvaluator }
 
 public sealed class PowerShellWasmScriptBlock
 {

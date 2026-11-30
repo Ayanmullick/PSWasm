@@ -150,6 +150,11 @@ Write-Progress -Activity 'Loading' -Status 'Halfway' -PercentComplete 50
 Write-Verbose 'Verbose message'
 Write-Warning 'Warning message'
 Write-Error 'Error message'
+Write-Warning 'Check this value' 3>&1 | ForEach-Object {
+    "Captured $($_.GetType().Name): $($_.Message)"
+}
+Write-Error 'Optional lookup failed' 2>$null
+"Last error: $($Error[0].Exception.Message)"
   </script>
           </article>
           <article class="example">
@@ -416,6 +421,7 @@ $Matches[0]
 $Matches.Domain
 $Matches.User
 'Hello World' -replace @('(\w+) \w+', '$1 Browser')
+'Order #17, item #4' -replace '#(?<id>\d+)', { "ID-$($_.Groups['id'].Value)" }
 'a1 b22 c333' -split '\s+'
 ('key=a=b' -split '=',2) -join ' | '  # key | a=b
 switch -Regex ('browser-42') {
@@ -458,6 +464,7 @@ function Forward-Args {
 Forward-Args 'args' 5
 Forward-Args -Value 6 -Name 'forwarded'  # forwarded=6
 Forward-Args '-Value' 6                  # -Value=6
+Forward-Args -- -Value 7                 # -Value=7
   </script>
           </article>
           <article class="example" id="pipeline-functions">
