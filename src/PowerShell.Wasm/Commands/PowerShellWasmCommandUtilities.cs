@@ -52,6 +52,8 @@ internal static class PowerShellWasmCommandUtilities
         {
             null => false,
             bool boolValue => boolValue,
+            Language.PowerShellWasmSwitchParameter flag => flag.IsPresent,
+            char character => character != '\0',
             System.Text.RegularExpressions.RegexOptions options => options != System.Text.RegularExpressions.RegexOptions.None,
             byte or sbyte or short or ushort or int or uint or long or ulong or float or double =>
                 Convert.ToDouble(value, CultureInfo.InvariantCulture) != 0,
@@ -114,6 +116,14 @@ internal static class PowerShellWasmCommandUtilities
             else return false;
             return true;
         }
+        if (target is Language.PowerShellWasmSwitchParameter flag && memberName.Equals("IsPresent", StringComparison.OrdinalIgnoreCase))
+        {
+            value = flag.IsPresent;
+            return true;
+        }
+        if (target is Language.PowerShellWasmDictionaryBase &&
+            Language.PowerShellWasmDotNetBridge.TryGetInstanceMember(target, memberName, out value))
+            return value is not Language.PowerShellWasmDotNetMethod;
 
         if (TryGetCollectionProperty(target, memberName, out value))
         {

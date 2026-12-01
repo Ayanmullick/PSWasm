@@ -105,6 +105,7 @@ public readonly record struct PowerShellWasmToken(
     internal bool IsEscapedText { get; init; }
     internal bool IsInCatch { get; init; }
     internal bool IsInFinally { get; init; }
+    internal IReadOnlyList<string>? FinallyLoopLabels { get; init; }
     internal string? SourceScript { get; init; }
     internal bool HasDeferredMemberComment { get; init; }
 }

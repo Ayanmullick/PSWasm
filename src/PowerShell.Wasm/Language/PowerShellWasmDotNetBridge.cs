@@ -47,6 +47,7 @@ internal static class PowerShellWasmDotNetBridge
     private const string EnumerableType = "System.Collections.IEnumerable";
     private const string ObjectType = "System.Object";
     private const string CustomObjectType = "System.Management.Automation.PSCustomObject";
+    private const string SwitchParameterType = "System.Management.Automation.SwitchParameter";
     private const string WhereModeType = "System.Management.Automation.WhereOperatorSelectionMode";
     private const string ArrayListType = "System.Collections.ArrayList";
     private const string GenericListTypePrefix = "System.Collections.Generic.List";
@@ -83,7 +84,7 @@ internal static class PowerShellWasmDotNetBridge
             ("sbyte", "System.SByte"), ("short", "System.Int16"), ("ushort", "System.UInt16"),
             ("uint", "System.UInt32"), ("ulong", "System.UInt64"), ("float", "System.Single"),
             ("bigint", "System.Numerics.BigInteger"),
-            ("pscustomobject", CustomObjectType)
+            ("pscustomobject", CustomObjectType), ("switch", SwitchParameterType)
         })
         {
             aliases[alias] = fullName;
@@ -333,6 +334,8 @@ internal static class PowerShellWasmDotNetBridge
             StringType => input is string,
             "System.Char" => input is char,
             "System.Boolean" => input is bool,
+            SwitchParameterType => input is PowerShellWasmSwitchParameter,
+            SwitchParameterType + "[]" => input is PowerShellWasmSwitchParameter[],
             "System.Int32" => input is int,
             "System.Int64" => input is long,
             "System.Decimal" => input is decimal,
@@ -425,7 +428,12 @@ internal static class PowerShellWasmDotNetBridge
             if (value is not null) return true;
         }
 
-        if ((type.FullName is HashtableType or OrderedDictionaryType) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
+        if (type.FullName == SwitchParameterType && memberName.Equals("Present", StringComparison.OrdinalIgnoreCase))
+        {
+            value = new PowerShellWasmSwitchParameter(true);
+            return true;
+        }
+        if ((type.FullName is HashtableType or OrderedDictionaryType or SwitchParameterType) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
         {
             value = new PowerShellWasmDotNetMethod(type.FullName, memberName, null, IsStatic: true);
             return true;
@@ -614,6 +622,19 @@ internal static class PowerShellWasmDotNetBridge
 
         if (target is PowerShellWasmDiagnosticRecord) return false;
 
+        if (target is PowerShellWasmSwitchParameter flag)
+        {
+            if (memberName.Equals("IsPresent", StringComparison.OrdinalIgnoreCase)) value = flag.IsPresent;
+            else if (IsMember(memberName, "ToBool", "ToString", "Equals", "GetHashCode"))
+                value = new PowerShellWasmDotNetMethod(SwitchParameterType, memberName, flag, IsStatic: false);
+            else return false;
+            return true;
+        }
+
+        // The base view delegates only to the dictionary members already available in this runtime.
+        if (target is PowerShellWasmDictionaryBase dictionaryBase)
+            return TryGetDictionaryInstanceMember(dictionaryBase.Dictionary, memberName, out value);
+
         // Scripted replacements receive the BCL Match. Expose its result and capture data without arbitrary member access.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L1004-L1017
         if (target is Capture capture)
@@ -751,6 +772,22 @@ internal static class PowerShellWasmDotNetBridge
 
     private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments)
     {
+        if (method.DeclaringType == SwitchParameterType)
+        {
+            if (method.IsStatic)
+            {
+                RequireArgumentCount(method, arguments, 1);
+                return new PowerShellWasmSwitchParameter(Commands.PowerShellWasmCommandUtilities.ToBoolean(arguments[0]));
+            }
+            var flag = (PowerShellWasmSwitchParameter)method.Target!;
+            RequireArgumentCount(method, arguments, method.Name.Equals("Equals", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+            return method.Name.ToLowerInvariant() switch
+            {
+                "tobool" => flag.IsPresent, "tostring" => flag.ToString(),
+                "equals" => flag.Equals(arguments[0]), "gethashcode" => flag.GetHashCode(),
+                _ => throw new InvalidOperationException($"Unknown switch method '{method.Name}'.")
+            };
+        }
         if (method.DeclaringType == RegexType && method.IsStatic) return ConstructRegex(arguments);
         if (method.DeclaringType == MatchType && method.Target is Match match)
         {
@@ -924,7 +961,7 @@ internal static class PowerShellWasmDotNetBridge
     }
 
     // Only descriptors for runtime values and collection interfaces are exposed, never reflected Type instances or member discovery.
-    private static string? GetKnownRuntimeTypeName(object value) =>
+    internal static string? GetKnownRuntimeTypeName(object value) =>
         PowerShellWasmExceptionTypes.TryGetDescriptorType(value, out var exceptionType) ? exceptionType : value switch
     {
         string[] => "System.String[]",
@@ -954,11 +991,14 @@ internal static class PowerShellWasmDotNetBridge
         TimeSpan[] => "System.TimeSpan[]",
         object[] array when array.GetType() == typeof(object[]) => "System.Object[]",
         OrderedDictionary => OrderedDictionaryType,
+        PowerShellWasmDictionaryBase => "System.Management.Automation.PSObject",
         PowerShellWasmDiagnosticRecord diagnostic => diagnostic.TypeName,
         Hashtable => HashtableType,
         PowerShellWasmCustomObject => "System.Management.Automation.PSCustomObject",
         DictionaryEntry => "System.Collections.DictionaryEntry",
         string => StringType,
+        PowerShellWasmSwitchParameter => SwitchParameterType,
+        PowerShellWasmSwitchParameter[] => SwitchParameterType + "[]",
         bool => "System.Boolean",
         char => "System.Char",
         byte => "System.Byte",
@@ -978,6 +1018,7 @@ internal static class PowerShellWasmDotNetBridge
         TimeSpan => TimeSpanType,
         TimeZoneInfo => TimeZoneInfoType,
         PowerShellWasmWhereMode => WhereModeType,
+        PowerShellWasmAstExecutor.RangeValues.RangeEnumerator range => range.ToString(),
         IEnumerator or ICollection => value.GetType().FullName,
         _ => null
     };
@@ -1088,7 +1129,7 @@ internal static class PowerShellWasmDotNetBridge
             TypeAliases.TryGetValue(trimmed[..^2].Trim(), out var elementType) && elementType is
                 ObjectType or StringType or "System.Char" or "System.Boolean" or "System.Int32" or "System.Int64" or DoubleType or "System.Byte"
                 or "System.SByte" or "System.Int16" or "System.UInt16" or "System.UInt32" or "System.UInt64" or "System.Single"
-                or "System.Decimal" or "System.Numerics.BigInteger")
+                or "System.Decimal" or "System.Numerics.BigInteger" or SwitchParameterType)
         {
             fullName = elementType + "[]";
             return true;
@@ -2052,6 +2093,7 @@ internal static class PowerShellWasmDotNetBridge
         {
             null => false,
             bool boolValue => boolValue,
+            PowerShellWasmSwitchParameter flag => flag.IsPresent,
             string text => text.Length > 0,
             _ => Convert.ToBoolean(value, CultureInfo.InvariantCulture)
         };
@@ -2111,6 +2153,11 @@ internal sealed record PowerShellWasmDotNetType(string FullName)
 {
     public override string ToString() =>
         $"[{FullName}]";
+}
+
+internal sealed record PowerShellWasmDictionaryBase(IDictionary Dictionary)
+{
+    public override string ToString() => "psbase";
 }
 
 internal sealed record PowerShellWasmDotNetMethod(

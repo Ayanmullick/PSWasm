@@ -235,22 +235,57 @@ public sealed class PowerShellWasmExecutionContext
         frame.PrivateNames.Remove(name);
     }
 
+    internal bool HasOptimizedVariable(string name, CastExpressionAst read)
+    {
+        var target = ResolveVariableAssignment(_frame, name);
+        return !target.ReplacePrivate && target.Frame.OptimizedTypes.ContainsKey(target.Name) &&
+            !target.Frame.OptimizedTypes.PossiblyUnassignedReads.Contains(read);
+    }
+
     // Type-constrained assignments replace attributes only after successful conversion; ordinary writes reuse them.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/VariableOps.cs#L17-L120
-    internal object? SetTypedVariable(string name, object? value, IReadOnlyList<string> typeNames)
+    internal object? SetTypedVariable(string name, object? value, IReadOnlyList<string> typeNames, bool useVariableAttributes)
     {
         var target = ResolveVariableAssignment(_frame, name);
         var frame = target.Frame;
         name = target.Name;
         AssertWritableVariable(name);
-        if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out var localType))
+        if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out var localType) && !useVariableAttributes)
         {
             value = ConvertOptimizedValue(localType, value);
             StoreVariable(target, value);
             return value;
         }
         var constraint = new VariableConstraint(typeNames, []);
-        value = constraint.Convert(value, this);
+        try { value = constraint.Convert(value, this); }
+        catch (Exception failure) when (useVariableAttributes &&
+            failure is InvalidOperationException or InvalidCastException or FormatException or OverflowException or ArgumentException)
+        {
+            const string type = "ArgumentTransformationMetadataException";
+            var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, failure.Message,
+                failure, PowerShellWasmExceptionTypes.InvalidCast);
+            CreateErrorRecord(error, type, "RuntimeException");
+            error.Data[StatementErrorDataKey] = true;
+            throw error;
+        }
+        // A parenthesized variable uses VariableOps even when its storage is a local tuple field. Transform the
+        // incoming value first, then write an existing field in its declared type. A new PSVariable with attributes
+        // cannot replace a reserved tuple field; the native error terminates this statement.
+        // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/SessionStateScope.cs#L424-L459
+        if (!target.ReplacePrivate && frame.OptimizedTypes.TryGetValue(name, out localType))
+        {
+            if (!frame.Values.ContainsKey(name))
+            {
+                var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.SessionStateUnauthorized,
+                    $"Cannot overwrite variable {name} because the variable has been optimized. Try using the New-Variable or " +
+                    "Set-Variable cmdlet (without any aliases), or dot-source the command that you are using to set the variable.");
+                CreateErrorRecord(error, "SessionStateUnauthorizedAccessException", "VariableNotWritableRare")["TargetObject"] = name;
+                error.Data[StatementErrorDataKey] = true;
+                throw error;
+            }
+            StoreVariable(target, ConvertOptimizedValue(localType, value));
+            return value;
+        }
         StoreVariable(target, value);
         frame.Constraints[name] = constraint;
         return value;
@@ -379,7 +414,7 @@ public sealed class PowerShellWasmExecutionContext
     }
 
     internal IDisposable WithScriptScope(IReadOnlyDictionary<string, object?> variables,
-        IReadOnlyDictionary<string, string>? optimizedTypes = null)
+        PowerShellWasmVariableAnalysis.LocalSlots? optimizedTypes = null)
     {
         return PushVariableFrame(variables, isOverlay: false, optimizedTypes);
     }
@@ -387,6 +422,15 @@ public sealed class PowerShellWasmExecutionContext
     internal IDisposable WithTemporaryVariables(IReadOnlyDictionary<string, object?> variables)
     {
         return PushVariableFrame(variables, isOverlay: true);
+    }
+
+    // Compiler.AutomaticVarSaver captures the local iterator before evaluating the condition and restores it in finally.
+    // The loop advances its own reference even when a script overwrites the visible variable.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Compiler.cs#L4917-L5041
+    internal IDisposable SaveLoopIterator(string name)
+    {
+        var previous = GetRawVariable("local:" + name);
+        return new ActionScope(() => AssignVariable(name, previous));
     }
 
     internal IDisposable WithPipelineItem(object? value)
@@ -403,6 +447,7 @@ public sealed class PowerShellWasmExecutionContext
     {
         var previous = _currentException;
         _currentException = error;
+        error.Data.Remove(StatementErrorDataKey);
         var original = RecordException(error);
         var record = new Dictionary<string, object?>(original, StringComparer.OrdinalIgnoreCase);
         var identity = _errorExceptions.GetValue(original, _ => new(error, error, IsException: false));
@@ -466,9 +511,9 @@ public sealed class PowerShellWasmExecutionContext
 
     // Throw accepts the original error/exception, or creates a RuntimeException for the converted value.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L2079-L2120
-    internal Exception CreateRuntimeException(string message, string? errorId = null)
+    internal Exception CreateRuntimeException(string message, string? errorId = null, Exception? inner = null, string? innerType = null)
     {
-        var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.Runtime, message);
+        var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.Runtime, message, inner, innerType);
         CreateErrorRecord(error, "RuntimeException", errorId ?? message, "RuntimeException");
         return error;
     }
@@ -631,6 +676,21 @@ public sealed class PowerShellWasmExecutionContext
 
     internal string OutputFieldSeparator =>
         GetPreferenceValue("OFS", " ");
+
+    private const string StatementErrorDataKey = "PSWasm.StatementError";
+
+    internal async ValueTask<bool> TryReportStatementErrorAsync(Exception error, bool inTry, CancellationToken token)
+    {
+        if (inTry || !error.Data.Contains(StatementErrorDataKey)) return false;
+        error.Data.Remove(StatementErrorDataKey);
+        var preference = GetPreferenceValue("ErrorActionPreference", "Continue");
+        if (IsStoppingPreference(preference)) return false;
+        if (!preference.Equals("Ignore", StringComparison.OrdinalIgnoreCase) &&
+            !preference.Equals("SilentlyContinue", StringComparison.OrdinalIgnoreCase))
+            await WriteOutputAsync(new PowerShellWasmStreamRecord("Error", error.Message,
+                Diagnostic: (PowerShellWasmDiagnosticRecord)error.Data[ErrorRecordDataKey]!), token);
+        return true;
+    }
 
     internal Dictionary<string, object?> RecordException(Exception error)
     {
@@ -958,18 +1018,16 @@ public sealed class PowerShellWasmExecutionContext
     }
 
     private IDisposable PushVariableFrame(IReadOnlyDictionary<string, object?> variables, bool isOverlay,
-        IReadOnlyDictionary<string, string>? optimizedTypes = null)
+        PowerShellWasmVariableAnalysis.LocalSlots? optimizedTypes = null)
     {
         var previous = _frame;
-        _frame = new VariableFrame(previous, isOverlay);
+        _frame = new VariableFrame(previous, isOverlay, optimizedTypes);
         foreach (var item in variables)
         {
             var path = ParseVariablePath(item.Key);
             _frame.Values[path.Name] = item.Value;
             if (path.Scope?.Equals("private", StringComparison.OrdinalIgnoreCase) == true) _frame.PrivateNames.Add(path.Name);
         }
-        if (optimizedTypes is not null)
-            foreach (var item in optimizedTypes) _frame.OptimizedTypes[UnaliasVariableName(item.Key)] = item.Value;
         return new ActionScope(() => _frame = previous);
     }
 
@@ -1143,13 +1201,14 @@ public sealed class PowerShellWasmExecutionContext
     private sealed record PowerShellWasmStreamRecord(string StreamName, object? Value, bool IsVisible = true,
         PowerShellWasmDiagnosticRecord? Diagnostic = null, bool MergeWhenSilent = false);
 
-    internal sealed class VariableFrame(VariableFrame? parent, bool isOverlay)
+    internal sealed class VariableFrame(VariableFrame? parent, bool isOverlay, PowerShellWasmVariableAnalysis.LocalSlots? optimizedTypes = null)
     {
         internal VariableFrame? Parent { get; } = parent;
         internal bool IsOverlay { get; } = isOverlay;
         internal Dictionary<string, object?> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
         internal Dictionary<string, VariableConstraint> Constraints { get; } = new(StringComparer.OrdinalIgnoreCase);
-        internal Dictionary<string, string> OptimizedTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal PowerShellWasmVariableAnalysis.LocalSlots OptimizedTypes { get; } = optimizedTypes ?? EmptySlots;
+        private static readonly PowerShellWasmVariableAnalysis.LocalSlots EmptySlots = new();
         internal HashSet<string> PrivateNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         internal Dictionary<string, PowerShellWasmScriptFunction> Functions { get; } = new(StringComparer.OrdinalIgnoreCase);
         internal HashSet<string> PrivateFunctionNames { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -1194,7 +1253,7 @@ internal sealed record PowerShellWasmScriptFunction(
     IReadOnlyList<ParameterDeclarationAst> Parameters,
     ScriptAst Body)
 {
-    private IReadOnlyDictionary<string, string>? _localTypes;
-    internal IReadOnlyDictionary<string, string> LocalTypes =>
+    private PowerShellWasmVariableAnalysis.LocalSlots? _localTypes;
+    internal PowerShellWasmVariableAnalysis.LocalSlots LocalTypes =>
         _localTypes ??= PowerShellWasmVariableAnalysis.Analyze(Body, Parameters);
 }

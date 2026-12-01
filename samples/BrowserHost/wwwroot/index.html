@@ -305,6 +305,19 @@ $mixedKeys = [ordered]@{Label='position zero'; $numberKey='number key'; '4'='tex
 "String key 4: $($mixedKeys['4'])"
   </script>
           </article>
+          <article class="example" id="column-values">
+            <h3>Read a row in column order</h3>
+            <script type="pwsh" id="column-values-script">
+$SampleRow = [ordered]@{ A = 2; B = 3; C = 5; Count = 10 }
+function Get-ColumnValue([switch]$Descending) {
+    $Names = if ($Descending.IsPresent) { 'C'..'A' } else { 'A'..'C' }
+    foreach ($Name in $Names) { "$Name=$($SampleRow[[string]$Name])" }
+}
+(Get-ColumnValue -Descending) -join ', '
+"Stored count: $($SampleRow.Count)"
+"Fields in the row: $($SampleRow.psbase.Count)"
+            </script>
+          </article>
         </div>
       </details>
 

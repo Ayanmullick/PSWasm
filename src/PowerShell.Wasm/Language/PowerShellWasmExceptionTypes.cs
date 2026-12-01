@@ -12,6 +12,7 @@ internal static class PowerShellWasmExceptionTypes
     internal const string MethodInvocation = "System.Management.Automation.MethodInvocationException";
     internal const string CommandNotFound = "System.Management.Automation.CommandNotFoundException";
     internal const string PreferenceStop = "System.Management.Automation.ActionPreferenceStopException";
+    internal const string SessionStateUnauthorized = "System.Management.Automation.SessionStateUnauthorizedAccessException";
     internal const string WriteError = "Microsoft.PowerShell.Commands.WriteErrorException";
 
     private sealed record Classification(string Wrapper, string? Inner, bool InnerAfterWrapper = false, bool ExplicitInner = false);
@@ -40,6 +41,8 @@ internal static class PowerShellWasmExceptionTypes
         ["System.Management.Automation.MethodException"] = "System.Management.Automation.ExtendedTypeSystemException",
         [MethodInvocation] = "System.Management.Automation.MethodException", [CommandNotFound] = Runtime,
         [PreferenceStop] = Runtime, [WriteError] = "System.SystemException",
+        ["System.Management.Automation.SessionStateException"] = Runtime,
+        [SessionStateUnauthorized] = "System.Management.Automation.SessionStateException",
         ["System.Management.Automation.ParameterBindingException"] = Runtime,
         ["System.Management.Automation.ParameterBindingArgumentTransformationException"] = "System.Management.Automation.ParameterBindingException",
         ["System.Management.Automation.ParameterBindingValidationException"] = "System.Management.Automation.ParameterBindingException",

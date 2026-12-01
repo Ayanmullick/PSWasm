@@ -11,7 +11,8 @@ public sealed class PowerShellWasmParser
 {
     public ScriptAst Parse(string script) => Parse(script, insideCatch: false, allowNamedBlocks: true);
 
-    internal ScriptAst Parse(string script, bool insideCatch, bool insideFinally = false, bool allowNamedBlocks = false)
+    internal ScriptAst Parse(string script, bool insideCatch, bool insideFinally = false, bool allowNamedBlocks = false,
+        IReadOnlyList<string>? finallyLoopLabels = null)
     {
         var genericMemberCommentOffsets = new HashSet<int>();
         var memberRedirections = new HashSet<int>();
@@ -21,7 +22,7 @@ public sealed class PowerShellWasmParser
                 simpleMemberContext: false, genericMemberCommentOffsets, memberRedirections)
                 .Select(token => token with { SourceScript = script }).ToArray();
             if (insideCatch) tokens = MarkInsideCatch(tokens);
-            if (insideFinally) tokens = MarkInsideFinally(tokens, true);
+            if (insideFinally) tokens = MarkInsideFinally(tokens, true, finallyLoopLabels);
             try { return ParseScript(tokens, allowNamedBlocks: allowNamedBlocks); }
             catch (GenericMemberCommentException retry) when (genericMemberCommentOffsets.Add(retry.Offset))
             {
@@ -67,14 +68,15 @@ public sealed class PowerShellWasmParser
 
     // Return cannot leave a finally block; a nested function/scriptblock starts its own return boundary.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/SemanticChecks.cs#L630-L665
-    private static IReadOnlyList<PowerShellWasmToken> MarkInsideFinally(IEnumerable<PowerShellWasmToken> tokens, bool value) =>
-        tokens.Select(token => token with { IsInFinally = value }).ToArray();
+    private static IReadOnlyList<PowerShellWasmToken> MarkInsideFinally(IEnumerable<PowerShellWasmToken> tokens, bool value,
+        IReadOnlyList<string>? labels = null) =>
+        tokens.Select(token => token with { IsInFinally = value, FinallyLoopLabels = labels }).ToArray();
 
     private static StringExpressionAst ParseStringToken(PowerShellWasmToken token)
     {
         var expression = new StringExpressionAst(token.Text, token.Kind == PowerShellWasmTokenKind.ExpandableStringLiteral)
             { LiteralDollarOffsets = token.LiteralDollarOffsets, VariableBoundaryOffsets = token.VariableBoundaryOffsets,
-                IsInCatch = token.IsInCatch, IsInFinally = token.IsInFinally };
+                IsInCatch = token.IsInCatch, IsInFinally = token.IsInFinally, FinallyLoopLabels = token.FinallyLoopLabels };
         if (!expression.IsExpandable) return expression;
 
         // Native parsing and semantic validation visit interpolation ASTs even in unreachable code.
@@ -83,7 +85,7 @@ public sealed class PowerShellWasmParser
             if (token.Text[index] != '$' || token.LiteralDollarOffsets?.Contains(index) == true) continue;
             if (TryReadExpandableSubexpression(token.Text, index, out var script, out var nextIndex))
             {
-                _ = new PowerShellWasmParser().Parse(script, token.IsInCatch, token.IsInFinally);
+                _ = new PowerShellWasmParser().Parse(script, token.IsInCatch, token.IsInFinally, finallyLoopLabels: token.FinallyLoopLabels);
                 index = nextIndex - 1;
             }
             else if (PowerShellWasmTokenizer.TryReadVariableName(token.Text, index, out _, out var variableEnd,
@@ -150,11 +152,11 @@ public sealed class PowerShellWasmParser
     private static ScriptAst BuildScriptBody(List<StatementAst> statements, bool allowParamBlock)
     {
         var contentStart = statements.FindIndex(static statement => statement is not MetadataAttributeStatementAst);
-        var usesCmdletBinding = statements.TakeWhile(static statement => statement is MetadataAttributeStatementAst)
-            .OfType<MetadataAttributeStatementAst>().Any(static attribute => attribute.Name.Equals("CmdletBinding", StringComparison.OrdinalIgnoreCase));
+        var cmdletBinding = statements.TakeWhile(static statement => statement is MetadataAttributeStatementAst)
+            .OfType<MetadataAttributeStatementAst>().FirstOrDefault(static attribute => attribute.Name.Equals("CmdletBinding", StringComparison.OrdinalIgnoreCase));
         if (contentStart < 0)
         {
-            return new ScriptAst([]) { UsesCmdletBinding = usesCmdletBinding };
+            return new ScriptAst([]) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true };
         }
 
         if (contentStart > 0)
@@ -165,7 +167,7 @@ public sealed class PowerShellWasmParser
         var paramBlockIndex = statements.FindIndex(static statement => statement is ParamBlockStatementAst);
         if (paramBlockIndex < 0)
         {
-            return new ScriptAst(statements) { UsesCmdletBinding = usesCmdletBinding };
+            return new ScriptAst(statements) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true };
         }
 
         if (!allowParamBlock)
@@ -185,7 +187,10 @@ public sealed class PowerShellWasmParser
 
         var paramBlock = (ParamBlockStatementAst)statements[0];
         return new ScriptAst(statements.Skip(1).ToArray(), paramBlock.Parameters)
-            { UsesCmdletBinding = usesCmdletBinding || paramBlock.Parameters.Any(static parameter => parameter.HasParameterAttribute) };
+        {
+            UsesCmdletBinding = cmdletBinding is not null || paramBlock.Parameters.Any(static parameter => parameter.HasParameterAttribute),
+            PositionalBinding = cmdletBinding?.PositionalBinding ?? true
+        };
     }
 
     private static List<StatementAst> ParseStatements(IReadOnlyList<PowerShellWasmToken> tokens, ref int position, bool allowNamedBlocks)
@@ -228,29 +233,25 @@ public sealed class PowerShellWasmParser
             return ParseIfStatement(tokens);
         }
 
-        if (IsKeyword(tokens, 0, "foreach"))
+        var loopStart = FindLoopKeyword(tokens, 0);
+        if (loopStart >= 0)
         {
-            return ParseForEachStatement(tokens);
-        }
-
-        if (IsKeyword(tokens, 0, "while"))
-        {
-            return ParseWhileStatement(tokens);
-        }
-
-        if (IsKeyword(tokens, 0, "do"))
-        {
-            return ParseDoWhileStatement(tokens);
-        }
-
-        if (IsKeyword(tokens, 0, "for"))
-        {
-            return ParseForStatement(tokens);
-        }
-
-        if (IsKeyword(tokens, 0, "switch"))
-        {
-            return ParseSwitchStatement(tokens);
+            var label = loopStart == 0 ? null : tokens[1].Text;
+            var loopTokens = loopStart == 0 ? tokens : tokens.Skip(loopStart).ToArray();
+            if (loopTokens[0].IsInFinally)
+            {
+                string[] labels = [.. loopTokens[0].FinallyLoopLabels ?? [], label ?? string.Empty];
+                loopTokens = loopTokens.Select(token => token with { FinallyLoopLabels = labels }).ToArray();
+            }
+            LabeledStatementAst loop = loopTokens[0].Text.ToLowerInvariant() switch
+            {
+                "foreach" => ParseForEachStatement(loopTokens),
+                "while" => ParseWhileStatement(loopTokens),
+                "do" => ParseDoWhileStatement(loopTokens),
+                "for" => ParseForStatement(loopTokens),
+                _ => ParseSwitchStatement(loopTokens)
+            };
+            return loop with { Label = label };
         }
 
         if (IsKeyword(tokens, 0, "function"))
@@ -285,24 +286,15 @@ public sealed class PowerShellWasmParser
             return new ReturnStatementAst(tokens.Count == 1 ? null : ParseParenthesizedExpressionValue(tokens.Skip(1).ToArray()));
         }
 
-        if (IsKeyword(tokens, 0, "break"))
+        if (IsKeyword(tokens, 0, "break") || IsKeyword(tokens, 0, "continue"))
         {
-            if (tokens.Count > 1)
-            {
-                throw new InvalidOperationException("The browser-safe break statement does not accept arguments.");
-            }
-
-            return new BreakStatementAst();
-        }
-
-        if (IsKeyword(tokens, 0, "continue"))
-        {
-            if (tokens.Count > 1)
-            {
-                throw new InvalidOperationException("The browser-safe continue statement does not accept arguments.");
-            }
-
-            return new ContinueStatementAst();
+            var label = tokens.Count == 1 ? null : ExpressionParser.ParseLabelOrKey(tokens.Skip(1).ToArray(), "loop label");
+            LoopControlStatementAst flow = IsKeyword(tokens, 0, "break")
+                ? new BreakStatementAst { Label = label } : new ContinueStatementAst { Label = label };
+            if (tokens[0].IsInFinally && !(tokens[0].FinallyLoopLabels is { Count: > 0 } labels &&
+                flow.ConstantLabel is { } name && (name.Length == 0 || labels.Contains(name, StringComparer.OrdinalIgnoreCase))))
+                throw new InvalidOperationException("Flow of control cannot leave a Finally block.");
+            return flow;
         }
 
         if (TryParseCompoundAssignmentStatement(tokens, out var compoundAssignment))
@@ -356,8 +348,7 @@ public sealed class PowerShellWasmParser
         var pipelineSegments = SplitTopLevel(tokens, PowerShellWasmTokenKind.Pipe);
         if (pipelineSegments.Count > 1)
         {
-            return new PipelineStatementAst(pipelineSegments.Select(segment => requireCompleteExpressions && !IsCommandSegment(segment)
-                ? (PipelineElementAst)new ExpressionPipelineElementAst(ParseValue(segment)) : ParsePipelineElement(segment)).ToArray());
+            return ParsePipelineElements(pipelineSegments, requireCompleteExpressions);
         }
 
         if (IsCommandSegment(tokens))
@@ -712,7 +703,19 @@ public sealed class PowerShellWasmParser
             return false;
         }
 
-        statement = new MetadataAttributeStatementAst(GetAttributeAnnotationName(annotation));
+        var name = GetAttributeAnnotationName(annotation);
+        statement = new MetadataAttributeStatementAst(name);
+        if (name.Equals("CmdletBinding", StringComparison.OrdinalIgnoreCase))
+        {
+            bool? positionalBinding = null;
+            foreach (var parts in ReadAttributeArguments(tokens, 1, afterPosition - 1))
+            {
+                if (!parts[0].Text.Equals("PositionalBinding", StringComparison.OrdinalIgnoreCase)) continue;
+                if (positionalBinding.HasValue) throw new InvalidOperationException("Duplicate CmdletBinding argument 'PositionalBinding'.");
+                positionalBinding = ReadAttributeBooleanArgument(parts);
+            }
+            statement = statement with { PositionalBinding = positionalBinding ?? true };
+        }
         return true;
     }
 
@@ -758,11 +761,11 @@ public sealed class PowerShellWasmParser
         }
 
         position++;
-        if (parameters.Any(static p => p.ValueFromPipeline || p.ValueFromPipelineByPropertyName))
+        if (parameters.Any(static p => p.ValueFromPipeline || p.ValueFromPipelineByPropertyName || p.ValueFromRemainingArguments))
         {
             var namedSets = parameters.SelectMany(static p => p.NamedParameterSets).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            if (namedSets.Contains(null)) throw new InvalidOperationException("Pipeline binding requires literal parameter set names.");
-            if (namedSets.Length > 1) throw new InvalidOperationException("Pipeline binding across multiple named parameter sets is not supported.");
+            if (namedSets.Contains(null)) throw new InvalidOperationException("Parameter binding requires literal parameter set names.");
+            if (namedSets.Length > 1) throw new InvalidOperationException("Binding across multiple named parameter sets is not supported.");
         }
         return parameters;
     }
@@ -775,8 +778,8 @@ public sealed class PowerShellWasmParser
     private static ParameterDeclarationAst ReadParameterDeclaration(IReadOnlyList<PowerShellWasmToken> tokens, ref int position)
     {
         var annotations = new List<string>();
-        var namedSets = new List<string?>();
-        bool hasParameterAttribute = false, byValue = false, byProperty = false;
+        var options = new ParameterOptions();
+        bool hasParameterAttribute = false;
         while (CurrentKind(tokens, position) == PowerShellWasmTokenKind.LBracket)
         {
             var start = position + 1;
@@ -785,7 +788,7 @@ public sealed class PowerShellWasmParser
             if (GetAttributeAnnotationName(annotation).Equals("Parameter", StringComparison.OrdinalIgnoreCase))
             {
                 hasParameterAttribute = true;
-                ReadPipelineParameterOptions(tokens, start, position - 1, ref byValue, ref byProperty, namedSets);
+                ReadParameterOptions(tokens, start, position - 1, options);
             }
             SkipParameterNewLines(tokens, ref position);
         }
@@ -793,6 +796,7 @@ public sealed class PowerShellWasmParser
         // ParameterAst.StaticType uses the first type constraint; attributes never replace it.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/ast.cs#L2383-L2399
         var typeConstraints = annotations.Where(static annotation => !IsParameterAttributeAnnotation(annotation)).ToArray();
+        if (typeConstraints.Any(IsVoidType)) throw new InvalidOperationException("A parameter cannot have type void.");
         var typeName = typeConstraints.FirstOrDefault();
 
         if (position >= tokens.Count || tokens[position].Kind != PowerShellWasmTokenKind.Variable)
@@ -818,29 +822,44 @@ public sealed class PowerShellWasmParser
         return new ParameterDeclarationAst(name, typeName, defaultValue, ExtractParameterAliases(annotations), ExtractValidateSetValues(annotations))
         {
             AdditionalTypeNames = typeConstraints.Skip(1).ToArray(), HasParameterAttribute = hasParameterAttribute,
-            ValueFromPipeline = byValue, ValueFromPipelineByPropertyName = byProperty, NamedParameterSets = namedSets
+            ValueFromPipeline = options.ByValue, ValueFromPipelineByPropertyName = options.ByProperty,
+            RemainingArgumentsOption = options.RemainingArguments, Position = options.Position, NamedParameterSets = options.NamedSets
         };
     }
 
     // AttributeRule preserves named argument boundaries, including quoted or nested commas. Omitted flag values mean true.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L1054-L1288
-    private static void ReadPipelineParameterOptions(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end,
-        ref bool byValue, ref bool byProperty, List<string?> namedSets)
+    private sealed class ParameterOptions
+    {
+        public bool ByValue, ByProperty;
+        public bool? RemainingArguments;
+        public int? Position;
+        public List<string?> NamedSets { get; } = [];
+    }
+
+    private static IEnumerable<PowerShellWasmToken[]> ReadAttributeArguments(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end)
     {
         while (start < end && tokens[start].Kind != PowerShellWasmTokenKind.LParen) start++;
-        if (start == end) return;
+        if (start == end) yield break;
         while (end > start && tokens[end - 1].Kind == PowerShellWasmTokenKind.NewLine) end--;
         if (tokens[end - 1].Kind != PowerShellWasmTokenKind.RParen)
-            throw new InvalidOperationException("Expected ')' to close Parameter attribute.");
+            throw new InvalidOperationException("Expected ')' to close attribute arguments.");
 
         var args = tokens.Skip(start + 1).Take(end - start - 2).ToArray();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var arg in SplitTopLevel(args, PowerShellWasmTokenKind.Comma))
         {
             var parts = arg.Where(static token => token.Kind != PowerShellWasmTokenKind.NewLine).ToArray();
-            if (parts.Length == 0 || parts[0].Kind != PowerShellWasmTokenKind.Identifier) continue;
+            if (parts.Length > 0 && parts[0].Kind == PowerShellWasmTokenKind.Identifier) yield return parts;
+        }
+    }
+
+    private static void ReadParameterOptions(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end, ParameterOptions options)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parts in ReadAttributeArguments(tokens, start, end))
+        {
             var option = parts[0].Text.ToLowerInvariant();
-            if (option is not ("valuefrompipeline" or "valuefrompipelinebypropertyname" or "parametersetname")) continue;
+            if (option is not ("valuefrompipeline" or "valuefrompipelinebypropertyname" or "valuefromremainingarguments" or "parametersetname" or "position")) continue;
             if (!seen.Add(option)) throw new InvalidOperationException($"Duplicate Parameter attribute argument '{parts[0].Text}'.");
             if (parts.Length > 1 && (parts.Length < 3 || parts[1].Kind != PowerShellWasmTokenKind.Equals))
                 throw new InvalidOperationException($"Expected an attribute argument value for '{parts[0].Text}'.");
@@ -848,24 +867,39 @@ public sealed class PowerShellWasmParser
             if (option == "parametersetname")
             {
                 if (parts.Length == 3 && parts[2].Kind is PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral &&
-                    ExpressionParser.IsConstantString(ParseStringToken(parts[2])))
+                    ParseStringToken(parts[2]).IsConstant)
                 {
                     var name = parts[2].Text;
-                    if (name.Length != 0 && !name.Equals("__AllParameterSets", StringComparison.OrdinalIgnoreCase)) namedSets.Add(name);
+                    if (name.Length != 0 && !name.Equals("__AllParameterSets", StringComparison.OrdinalIgnoreCase)) options.NamedSets.Add(name);
                 }
-                else namedSets.Add(null);
+                else options.NamedSets.Add(null);
                 continue;
             }
-            var enabled = parts.Length == 1 || GetAttributeBoolean(new ExpressionParser(parts[2..]).Parse(requireComplete: true));
-            if (option == "valuefrompipeline") byValue |= enabled;
-            else byProperty |= enabled;
+            if (option == "position")
+            {
+                if (int.TryParse(string.Concat(parts.Skip(2).Select(token => token.Text)), CultureInfo.InvariantCulture, out var index))
+                    options.Position = index;
+                continue;
+            }
+            var enabled = ReadAttributeBooleanArgument(parts);
+            if (option == "valuefrompipeline") options.ByValue |= enabled;
+            else if (option == "valuefrompipelinebypropertyname") options.ByProperty |= enabled;
+            else options.RemainingArguments = options.RemainingArguments == true || enabled;
         }
+    }
+
+    private static bool ReadAttributeBooleanArgument(PowerShellWasmToken[] parts)
+    {
+        if (parts.Length == 1) return true;
+        if (parts.Length < 3 || parts[1].Kind != PowerShellWasmTokenKind.Equals)
+            throw new InvalidOperationException($"Expected an attribute argument value for '{parts[0].Text}'.");
+        return GetAttributeBoolean(new ExpressionParser(parts[2..]).Parse(requireComplete: true));
     }
 
     private static bool GetAttributeBoolean(ExpressionAst value) => value switch
     {
         NumberExpressionAst number => Commands.PowerShellWasmCommandUtilities.ToBoolean(number.Value),
-        StringExpressionAst text when ExpressionParser.IsConstantString(text) => text.Value.Length != 0,
+        StringExpressionAst text when text.IsConstant => text.Value.Length != 0,
         VariableExpressionAst { IsEnvironment: false } variable when variable.Name.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
         VariableExpressionAst { IsEnvironment: false } variable when variable.Name.Equals("false", StringComparison.OrdinalIgnoreCase) ||
             variable.Name.Equals("null", StringComparison.OrdinalIgnoreCase) => false,
@@ -1279,10 +1313,22 @@ public sealed class PowerShellWasmParser
         throw new InvalidOperationException($"Expected '}}' to close {blockName}.");
     }
 
-    private static PipelineElementAst ParsePipelineElement(IReadOnlyList<PowerShellWasmToken> tokens) =>
-        IsCommandSegment(tokens)
-            ? new CommandPipelineElementAst(ParseCommand(tokens))
-            : new ExpressionPipelineElementAst(ParseExpression(tokens));
+    // PipelineRule allows a value expression only as the first element of a pipeline.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/Parser.cs
+    private static PipelineStatementAst ParsePipelineElements(
+        IReadOnlyList<IReadOnlyList<PowerShellWasmToken>> segments, bool requireCompleteExpressions)
+    {
+        var elements = new List<PipelineElementAst>(segments.Count);
+        foreach (var segment in segments)
+        {
+            if (segment.Count == 0) throw new InvalidOperationException("Expected a pipeline element.");
+            if (IsCommandSegment(segment)) elements.Add(new CommandPipelineElementAst(ParseCommand(segment)));
+            else if (elements.Count == 0) elements.Add(new ExpressionPipelineElementAst(requireCompleteExpressions
+                ? new ExpressionParser(segment).Parse(requireComplete: true) : ParseExpression(segment)));
+            else throw new InvalidOperationException("Expressions are only allowed as the first element of a pipeline.");
+        }
+        return new PipelineStatementAst(elements);
+    }
 
     private static (IReadOnlyList<IReadOnlyList<PowerShellWasmToken>> Segments, IReadOnlyList<PipelineChainOperator> Operators)
         SplitTopLevelPipelineChain(IReadOnlyList<PowerShellWasmToken> tokens)
@@ -1571,7 +1617,8 @@ public sealed class PowerShellWasmParser
             // The shared expression tokenizer can put the start of the next argument inside this token (-p.suffix).
             var tail = PowerShellWasmTokenizer.Tokenize(script[end..tokenEnd])
                 .Where(t => t.Kind != PowerShellWasmTokenKind.EndOfInput)
-                .Select(t => t with { Offset = end + t.Offset, SourceScript = script, IsInCatch = token.IsInCatch, IsInFinally = token.IsInFinally });
+                .Select(t => t with { Offset = end + t.Offset, SourceScript = script, IsInCatch = token.IsInCatch,
+                    IsInFinally = token.IsInFinally, FinallyLoopLabels = token.FinallyLoopLabels });
             mutable[position++] = token with { Length = end - token.Offset, Text = script[token.Offset..end] };
             mutable.InsertRange(position, tail);
             break;
@@ -1928,9 +1975,7 @@ public sealed class PowerShellWasmParser
             var segments = SplitTopLevel(pipelineTokens, PowerShellWasmTokenKind.Pipe);
             if (segments.Count > 1)
             {
-                return new PipelineStatementAst(segments.Select(segment => IsCommandSegment(segment)
-                    ? (PipelineElementAst)new CommandPipelineElementAst(ParseCommand(segment))
-                    : new ExpressionPipelineElementAst(new ExpressionParser(segment).Parse(requireComplete: true))).ToArray());
+                return ParsePipelineElements(segments, requireCompleteExpressions: true);
             }
 
             // Pipeline grammar treats words such as 'if' as command names here, not as control-flow statements.
@@ -1987,7 +2032,9 @@ public sealed class PowerShellWasmParser
     private static bool IsStatementBoundaryNewLine(IReadOnlyList<PowerShellWasmToken> tokens, int position, int start = 0)
     {
         var previous = PreviousSignificantToken(tokens, position);
-        var next = NextSignificantToken(tokens, position + 1);
+        var nextPosition = position + 1;
+        while (CurrentKind(tokens, nextPosition) == PowerShellWasmTokenKind.NewLine) nextPosition++;
+        var next = nextPosition < tokens.Count ? tokens[nextPosition] : (PowerShellWasmToken?)null;
         var previousPosition = position - 1;
         while (previousPosition >= 0 && tokens[previousPosition].Kind == PowerShellWasmTokenKind.NewLine) previousPosition--;
         // Native post-primary member operators consume newlines for fluent expression syntax.
@@ -2000,9 +2047,26 @@ public sealed class PowerShellWasmParser
             IsExpressionMemberContinuation(tokens, start, position)) return false;
         return previous.HasValue &&
             next.HasValue &&
-            CanStartStatementAfterNewLine(next.Value.Kind) &&
+            (CanStartStatementAfterNewLine(next.Value.Kind) ||
+                next.Value.Kind == PowerShellWasmTokenKind.Colon && FindLoopKeyword(tokens, nextPosition) >= 0 ||
+                next.Value.Kind is PowerShellWasmTokenKind.Pipe or PowerShellWasmTokenKind.PipelineChainOr &&
+                HasBlankLineBeforePipe(tokens, position)) &&
             (CanEndStatementBeforeNewLine(previous.Value.Kind) ||
                 IsCommandArgumentAtLineEnd(tokens, start, position, previous.Value.Kind));
+    }
+
+    // Native IsPipeContinuation looks for the character '|', including the beginning of '||'.
+    // Intervening comment lines are allowed, but a whitespace-only line ends the statement.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/tokenizer.cs
+    private static bool HasBlankLineBeforePipe(IReadOnlyList<PowerShellWasmToken> tokens, int newline)
+    {
+        for (var i = newline + 1; i < tokens.Count && tokens[i].Kind == PowerShellWasmTokenKind.NewLine; i++)
+        {
+            var start = tokens[i - 1].Offset + tokens[i - 1].Length;
+            var source = tokens[i].SourceScript;
+            if (source is null || source.AsSpan(start, tokens[i].Offset - start).IsWhiteSpace()) return true;
+        }
+        return false;
     }
 
     private static int CurrentPipelineElementStart(IReadOnlyList<PowerShellWasmToken> tokens, int start, int position)
@@ -2118,7 +2182,6 @@ public sealed class PowerShellWasmParser
             PowerShellWasmTokenKind.RBrace or
             PowerShellWasmTokenKind.RBracket or
             PowerShellWasmTokenKind.Pipe or
-            PowerShellWasmTokenKind.PipelineChainAnd or
             PowerShellWasmTokenKind.PipelineChainOr or
             PowerShellWasmTokenKind.Colon);
 
@@ -2155,7 +2218,7 @@ public sealed class PowerShellWasmParser
         var statementValue = false;
         while (start < tokens.Count)
         {
-            if (IsCommandNameToken(tokens[start])) { statementValue = true; break; }
+            if (IsCommandNameToken(tokens[start]) || FindLoopKeyword(tokens, start) >= 0) { statementValue = true; break; }
             var separator = FindAssignmentOrPipelineSeparator(tokens, start);
             if (separator == tokens.Count) break;
             if (IsPipelineSeparator(tokens[separator].Kind)) { statementValue = true; break; }
@@ -2269,7 +2332,7 @@ public sealed class PowerShellWasmParser
     {
         VariableExpressionAst or MemberAccessExpressionAst or ComputedMemberAccessExpressionAst { NullConditional: false } or
             IndexExpressionAst { NullConditional: false } => true,
-        CastExpressionAst cast => IsSettableAssignmentTarget(cast.Operand),
+        CastExpressionAst cast => IsTypedAssignmentTarget(cast, simple: false),
         ParenthesizedExpressionAst parenthesized => IsSettableAssignmentTarget(parenthesized.Expression),
         _ => false
     };
@@ -2278,10 +2341,45 @@ public sealed class PowerShellWasmParser
     private static bool IsSimpleAssignmentTarget(ExpressionAst target) => target switch
     {
         ArrayExpressionAst array => array.Items.Count > 0 && array.Items.All(IsSimpleAssignmentTarget),
-        CastExpressionAst cast => IsSimpleAssignmentTarget(cast.Operand),
+        CastExpressionAst cast => IsTypedAssignmentTarget(cast, simple: true),
         ParenthesizedExpressionAst parenthesized => IsSimpleAssignmentTarget(parenthesized.Expression),
         _ => IsSettableAssignmentTarget(target)
     };
+
+    private static bool IsVoidType(string name) =>
+        name.Equals("void", StringComparison.OrdinalIgnoreCase) || name.Equals("System.Void", StringComparison.OrdinalIgnoreCase);
+
+    // CheckAssignmentTarget validates the innermost constraint on local automatic variables during parsing.
+    // The type names here identify slots only; checking them does not expose host objects to browser scripts.
+    // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/SemanticChecks.cs
+    private static bool IsTypedAssignmentTarget(CastExpressionAst cast, bool simple)
+    {
+        if (IsVoidType(cast.TypeName)) throw new InvalidOperationException("A variable cannot have type void.");
+        if (cast.Operand is VariableExpressionAst { IsEnvironment: false } variable)
+        {
+            var name = variable.Name;
+            if (name.StartsWith("local:", StringComparison.OrdinalIgnoreCase)) name = name[6..];
+            else if (name.StartsWith("private:", StringComparison.OrdinalIgnoreCase)) name = name[8..];
+            var expected = name.ToLowerInvariant() switch
+            {
+                "_" or "input" or "this" => "System.Object",
+                "args" => "System.Object[]",
+                "psscriptroot" or "pscommandpath" => "System.String",
+                "pscmdlet" => "System.Management.Automation.PSScriptCmdlet",
+                "psboundparameters" => "System.Management.Automation.PSBoundParametersDictionary",
+                "myinvocation" => "System.Management.Automation.InvocationInfo",
+                _ => null
+            };
+            if (expected is not null)
+            {
+                var fullName = PowerShellWasmDotNetBridge.TryResolveTypeName(cast.TypeName, out var resolved) ? resolved : cast.TypeName;
+                if (!expected.Equals(fullName, StringComparison.OrdinalIgnoreCase) &&
+                    !expected.Equals("System." + fullName, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Automatic variable '${name}' requires the type '{expected}'.");
+            }
+        }
+        return simple ? IsSimpleAssignmentTarget(cast.Operand) : IsSettableAssignmentTarget(cast.Operand);
+    }
 
     private static bool TryFindTopLevelCompoundAssignment(
         IReadOnlyList<PowerShellWasmToken> tokens,
@@ -2358,6 +2456,11 @@ public sealed class PowerShellWasmParser
     {
         var start = position;
         var blockStart = FindBlockStatementStart(tokens, start);
+        if (blockStart >= 0 && (IsKeyword(tokens, blockStart, "break") || IsKeyword(tokens, blockStart, "continue")))
+        {
+            position = ExpressionParser.EndOfLoopControl(tokens, blockStart + 1);
+            return RemoveTopLevelNewLines(tokens.Skip(start).Take(position - start).ToArray());
+        }
         if (blockStart >= 0) return ReadBlockStatementTokens(tokens, ref position, blockStart);
         var depth = 0;
         var leadingParamBlock = IsKeyword(tokens, start, "param") &&
@@ -2407,14 +2510,32 @@ public sealed class PowerShellWasmParser
         !(CurrentKind(tokens, position + 1) == PowerShellWasmTokenKind.LBracket &&
             Contiguous(tokens[position], tokens[position + 1]));
 
-    private static bool StartsBlockStatement(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
-        IsKeyword(tokens, position, "if") || IsKeyword(tokens, position, "foreach") || IsKeyword(tokens, position, "for") ||
-        IsKeyword(tokens, position, "while") || IsKeyword(tokens, position, "do") || IsKeyword(tokens, position, "switch") ||
-        IsKeyword(tokens, position, "try") || IsKeyword(tokens, position, "function");
+    private static bool IsSimpleName(PowerShellWasmToken name) =>
+        name is { Kind: PowerShellWasmTokenKind.Identifier, IsEscapedText: false, Text.Length: > 0 } &&
+        (char.IsLetter(name.Text[0]) || name.Text[0] == '_') && name.Text.All(ch => char.IsLetterOrDigit(ch) || ch == '_');
+
+    private static int FindLoopKeyword(IReadOnlyList<PowerShellWasmToken> tokens, int position)
+    {
+        if (CurrentKind(tokens, position) == PowerShellWasmTokenKind.Colon)
+        {
+            if (position + 1 >= tokens.Count || !Contiguous(tokens[position], tokens[position + 1]) ||
+                !IsSimpleName(tokens[position + 1])) return -1;
+            position += 2;
+            while (CurrentKind(tokens, position) == PowerShellWasmTokenKind.NewLine) position++;
+        }
+        return IsKeyword(tokens, position, "foreach") || IsKeyword(tokens, position, "for") || IsKeyword(tokens, position, "while") ||
+            IsKeyword(tokens, position, "do") || IsKeyword(tokens, position, "switch") ? position : -1;
+    }
+
+    private static int BlockKeywordIndex(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
+        IsKeyword(tokens, position, "if") || IsKeyword(tokens, position, "try") || IsKeyword(tokens, position, "function") ||
+        IsKeyword(tokens, position, "break") || IsKeyword(tokens, position, "continue")
+            ? position : FindLoopKeyword(tokens, position);
 
     private static int FindBlockStatementStart(IReadOnlyList<PowerShellWasmToken> tokens, int start)
     {
-        if (StartsBlockStatement(tokens, start)) return start;
+        var block = BlockKeywordIndex(tokens, start);
+        if (block >= 0) return block;
         if (IsCommandNameToken(tokens[start])) return -1;
         var targetStart = start;
         var depth = 0;
@@ -2428,7 +2549,8 @@ public sealed class PowerShellWasmParser
                 var next = i + 1;
                 while (CurrentKind(tokens, next) == PowerShellWasmTokenKind.NewLine) next++;
                 // Only find the boundary here. ParseStatement validates the targets once it has the full statement.
-                if (StartsBlockStatement(tokens, next)) return next;
+                var rhsBlock = BlockKeywordIndex(tokens, next);
+                if (rhsBlock >= 0) return rhsBlock;
                 if (next >= tokens.Count || IsCommandNameToken(tokens[next])) return -1;
                 targetStart = next;
                 i = next - 1;
@@ -3217,7 +3339,7 @@ public sealed class PowerShellWasmParser
                     Offset = original.Offset + token.Offset - prefixLength,
                     SourceScript = original.SourceScript,
                     IsInCatch = original.IsInCatch,
-                    IsInFinally = original.IsInFinally
+                    IsInFinally = original.IsInFinally, FinallyLoopLabels = original.FinallyLoopLabels
                 }).ToArray();
             foreach (var token in normalized)
                 if (token.Kind == PowerShellWasmTokenKind.Redirection) throw new MemberRedirectionException(token.Offset);
@@ -3270,7 +3392,7 @@ public sealed class PowerShellWasmParser
                 var constantKey = key switch
                 {
                     BareWordExpressionAst word => word.Value,
-                    StringExpressionAst text when IsConstantString(text) => text.Value,
+                    StringExpressionAst text when text.IsConstant => text.Value,
                     NumberExpressionAst number when !hasUnaryPlus => Convert.ToString(number.Value, CultureInfo.InvariantCulture),
                     _ => null
                 };
@@ -3283,19 +3405,6 @@ public sealed class PowerShellWasmParser
 
             Consume(PowerShellWasmTokenKind.RBrace);
             return new HashtableExpressionAst(entries);
-        }
-
-        internal static bool IsConstantString(StringExpressionAst key)
-        {
-            if (!key.IsExpandable) return true;
-            for (var index = key.Value.IndexOf('$'); index >= 0; index = key.Value.IndexOf('$', index + 1))
-            {
-                if (key.LiteralDollarOffsets?.Contains(index) == true) continue;
-                if (key.Value.AsSpan(index).StartsWith("$(", StringComparison.Ordinal) ||
-                    PowerShellWasmTokenizer.TryReadVariableName(key.Value, index, out _, out _,
-                        inExpandableString: true, key.VariableBoundaryOffsets)) return false;
-            }
-            return true;
         }
 
         // A hash entry's RHS is one statement, including pipelines and control-flow output; commas belong to its value.
@@ -3398,19 +3507,41 @@ public sealed class PowerShellWasmParser
             }
 
             var keyTokens = RemoveTopLevelNewLines(tokens.Skip(start).Take(_position - start).ToArray());
+            return ParseLabelOrKey(keyTokens, "hashtable key");
+        }
+
+        internal static ExpressionAst ParseLabelOrKey(IReadOnlyList<PowerShellWasmToken> keyTokens, string context)
+        {
             // Adapt LabelOrKeyRule: a simple identifier ends the key immediately. Otherwise parse one unary
             // expression; parentheses start their own expression and permit binary operators and commas.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L2192-L2234
-            if (keyTokens.Count == 1 && keyTokens[0] is { Kind: PowerShellWasmTokenKind.Identifier, IsEscapedText: false } name &&
-                name.Text.Length > 0 && (char.IsLetter(name.Text[0]) || name.Text[0] == '_') &&
-                name.Text.All(ch => char.IsLetterOrDigit(ch) || ch == '_'))
-                return ParseBareWordToken(name);
+            if (keyTokens.Count == 1 && IsSimpleName(keyTokens[0])) return ParseBareWordToken(keyTokens[0]);
 
             var parser = new ExpressionParser(keyTokens) { _requireComplete = true, _disableCommaOperator = true };
             var key = parser.ParseUnary();
             if (parser.Current.Kind != PowerShellWasmTokenKind.EndOfInput)
-                throw new InvalidOperationException($"Unexpected token '{parser.Current.Text}' in hashtable key.");
+                throw new InvalidOperationException($"Unexpected token '{parser.Current.Text}' in {context}.");
             return key;
+        }
+
+        // Upstream consumes one optional simple name or unary expression. Subsequent tokens start another statement,
+        // even on the same line, and must still be parsed before any part of the script can execute.
+        // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/Parser.cs#L2192-L2259
+        internal static int EndOfLoopControl(IReadOnlyList<PowerShellWasmToken> tokens, int start)
+        {
+            if (start >= tokens.Count) return start;
+            if (IsSimpleName(tokens[start])) return start + 1;
+            var kind = tokens[start].Kind;
+            if (!(kind.IsUnaryOperator() || kind is PowerShellWasmTokenKind.Number or PowerShellWasmTokenKind.Variable or
+                PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral or
+                PowerShellWasmTokenKind.LParen or PowerShellWasmTokenKind.LBrace or PowerShellWasmTokenKind.LBracket or
+                PowerShellWasmTokenKind.AtLParen or PowerShellWasmTokenKind.AtLBrace or PowerShellWasmTokenKind.DollarLParen))
+                return start;
+            var parser = new ExpressionParser(tokens) { _position = start, _requireComplete = true, _disableCommaOperator = true };
+            parser.ParseUnary();
+            // In argument mode an adjacent binary operator can make the word generic (e.g. break $x+2).
+            return parser._position < tokens.Count && parser.Current.Kind.IsBinaryOperator() &&
+                Contiguous(tokens[parser._position - 1], parser.Current) ? start : parser._position;
         }
 
         private void Consume(PowerShellWasmTokenKind kind)

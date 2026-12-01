@@ -19,6 +19,7 @@ public sealed record ScriptAst(IReadOnlyList<StatementAst> Statements, IReadOnly
     public ScriptAst? EndBlock { get; init; }
     public bool HasNamedBlocks => BeginBlock is not null || ProcessBlock is not null || EndBlock is not null;
     public bool UsesCmdletBinding { get; init; }
+    public bool PositionalBinding { get; init; } = true;
 }
 
 public abstract record StatementAst : PowerShellWasmAst;
@@ -80,24 +81,31 @@ public sealed record IfStatementAst(
 
 public sealed record IfClauseAst(ExpressionAst Condition, ScriptAst Body) : PowerShellWasmAst;
 
-public sealed record ForEachStatementAst(string VariableName, ExpressionAst Collection, ScriptAst Body) : StatementAst;
+// The native LabeledStatementAst associates a name with loops and switch.
+// https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/Parser.cs#L2299-L2339
+public abstract record LabeledStatementAst : StatementAst
+{
+    public string? Label { get; init; }
+}
 
-public sealed record WhileStatementAst(ExpressionAst Condition, ScriptAst Body) : StatementAst;
+public sealed record ForEachStatementAst(string VariableName, ExpressionAst Collection, ScriptAst Body) : LabeledStatementAst;
 
-public sealed record DoWhileStatementAst(ScriptAst Body, ExpressionAst Condition, bool Until) : StatementAst;
+public sealed record WhileStatementAst(ExpressionAst Condition, ScriptAst Body) : LabeledStatementAst;
+
+public sealed record DoWhileStatementAst(ScriptAst Body, ExpressionAst Condition, bool Until) : LabeledStatementAst;
 
 public sealed record ForStatementAst(
     StatementAst? Initializer,
     ExpressionAst? Condition,
     StatementAst? Iterator,
-    ScriptAst Body) : StatementAst;
+    ScriptAst Body) : LabeledStatementAst;
 
 public sealed record SwitchStatementAst(
     ExpressionAst Input,
     IReadOnlyList<SwitchClauseAst> Clauses,
     IReadOnlyList<ScriptAst> DefaultBlocks,
     SwitchMatchMode MatchMode,
-    bool CaseSensitive) : StatementAst;
+    bool CaseSensitive) : LabeledStatementAst;
 
 public sealed record SwitchClauseAst(ExpressionAst Pattern, ScriptAst Body) : PowerShellWasmAst;
 
@@ -126,12 +134,18 @@ public sealed record ParameterDeclarationAst(
     public IReadOnlyList<string> AdditionalTypeNames { get; init; } = [];
     public bool ValueFromPipeline { get; init; }
     public bool ValueFromPipelineByPropertyName { get; init; }
+    public bool ValueFromRemainingArguments => RemainingArgumentsOption == true;
+    internal bool? RemainingArgumentsOption { get; init; }
+    internal int? Position { get; init; }
     internal bool HasParameterAttribute { get; init; }
     internal IReadOnlyList<string?> NamedParameterSets { get; init; } = [];
     internal IEnumerable<string> GetTypeNames() => TypeName is null ? AdditionalTypeNames : AdditionalTypeNames.Prepend(TypeName);
 }
 
-public sealed record MetadataAttributeStatementAst(string Name) : StatementAst;
+public sealed record MetadataAttributeStatementAst(string Name) : StatementAst
+{
+    public bool PositionalBinding { get; init; } = true;
+}
 
 public sealed record ReturnStatementAst(ExpressionAst? Expression) : StatementAst;
 
@@ -140,9 +154,21 @@ public sealed record ThrowStatementAst(ExpressionAst? Expression) : StatementAst
     public bool IsRethrow { get; init; }
 }
 
-public sealed record BreakStatementAst : StatementAst;
+public abstract record LoopControlStatementAst : StatementAst
+{
+    public ExpressionAst? Label { get; init; }
+    internal string? ConstantLabel => Label switch
+    {
+        null => string.Empty,
+        BareWordExpressionAst name => name.Value,
+        StringExpressionAst text when text.IsConstant => text.Value,
+        _ => null
+    };
+}
 
-public sealed record ContinueStatementAst : StatementAst;
+public sealed record BreakStatementAst : LoopControlStatementAst;
+
+public sealed record ContinueStatementAst : LoopControlStatementAst;
 
 public abstract record PipelineElementAst : PowerShellWasmAst;
 
@@ -197,6 +223,22 @@ public sealed record StringExpressionAst(string Value, bool IsExpandable) : Expr
     internal IReadOnlySet<int>? VariableBoundaryOffsets { get; init; }
     internal bool IsInCatch { get; init; }
     internal bool IsInFinally { get; init; }
+    internal IReadOnlyList<string>? FinallyLoopLabels { get; init; }
+    internal bool IsConstant
+    {
+        get
+        {
+            if (!IsExpandable) return true;
+            for (var index = Value.IndexOf('$'); index >= 0; index = Value.IndexOf('$', index + 1))
+            {
+                if (LiteralDollarOffsets?.Contains(index) == true) continue;
+                if (Value.AsSpan(index).StartsWith("$(", StringComparison.Ordinal) ||
+                    PowerShellWasmTokenizer.TryReadVariableName(Value, index, out _, out _,
+                        inExpandableString: true, VariableBoundaryOffsets)) return false;
+            }
+            return true;
+        }
+    }
 }
 
 public sealed record VariableExpressionAst(string Name, bool IsEnvironment) : ExpressionAst;

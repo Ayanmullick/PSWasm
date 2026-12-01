@@ -144,6 +144,11 @@ internal static class PowerShellWasmJson
             case bool boolValue:
                 writer.WriteBooleanValue(boolValue);
                 return;
+            case Language.PowerShellWasmSwitchParameter flag:
+                writer.WriteStartObject();
+                writer.WriteBoolean("IsPresent", flag.IsPresent);
+                writer.WriteEndObject();
+                return;
             case byte or sbyte or short or ushort or int or uint or long:
                 writer.WriteNumberValue(Convert.ToInt64(value, CultureInfo.InvariantCulture));
                 return;

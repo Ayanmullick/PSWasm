@@ -25,6 +25,7 @@ internal sealed class GetDateCommand(bool timeOnly = false) : IPowerShellWasmPip
         {
             null => false,
             bool boolValue => boolValue,
+            Language.PowerShellWasmSwitchParameter flag => flag.IsPresent,
             string stringValue => stringValue.Length > 0,
             _ => true
         };

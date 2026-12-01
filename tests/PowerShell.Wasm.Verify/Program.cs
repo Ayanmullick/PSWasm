@@ -7,6 +7,8 @@ var tests = new (string Name, Func<ValueTask> Run)[]
 {
     ("typed catch dispatch and try statement grammar", TypedCatchVerification.VerifyAsync),
     ("numeric literals and numeric value semantics", NumericLiteralVerification.VerifyAsync),
+    ("numeric and character ranges", RangeVerification.VerifyAsync),
+    ("labeled loop and switch control", LoopLabelVerification.VerifyAsync),
     ("quoted strings and command argument parsing", StringParsingVerification.VerifyAsync),
     ("collection ForEach and Where intrinsics", CollectionIntrinsicVerification.VerifyAsync),
     ("collection member and method enumeration", MemberEnumerationVerification.VerifyAsync),
@@ -1208,6 +1210,18 @@ $Choice = $true ?
     'yes' :
     'no'
 $Choice
+'left' `
+    && 'right'
+('kept'
+    # A pipe character can continue a pipeline chain on the next nonblank line.
+    || 'skipped')
+1,2
+    <# The comment may span
+       several lines. #>
+    | ForEach-Object { $_ * 3 }
+'trailing' |
+
+    Write-Output
 """);
 
     ExpectLines(result, [
@@ -1216,8 +1230,25 @@ $Choice
         "abc",
         "20",
         "30",
-        "yes"
+        "yes", "left", "right", "kept", "3", "6", "trailing"
     ]);
+
+    var runtime = new PowerShellWasmRuntime();
+    await runtime.ExecuteAsync("$sentinel = 'original'");
+    foreach (var script in new[] {
+        "'a'\n&& 'b'", "('a'\n&& 'b')", "@{v = 'a'\n&& 'b'}", "1\n\n| Write-Output",
+        "1\r\n \t\r\n|| 'b'", "1\n# comment\n\n| Write-Output", "1 | 2", "(1 | $value)",
+        "1 ||", "&& 'a'", "1 && && 2", "1 | | Write-Output"
+    })
+    {
+        try { await runtime.ExecuteAsync("$sentinel = 'changed'; " + script); }
+        catch (InvalidOperationException)
+        {
+            ExpectLines(await runtime.ExecuteAsync("$sentinel"), ["original"]);
+            continue;
+        }
+        throw new InvalidOperationException($"Expected a parse error for: {script}");
+    }
 }
 
 static async ValueTask VerifyDomSessionCommandsAsync()

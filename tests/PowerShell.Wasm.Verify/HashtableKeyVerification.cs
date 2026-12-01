@@ -7,6 +7,45 @@ internal static class HashtableKeyVerification
         // Native PowerShell 7.6.10 supplies the record values and distinguishes parse-time and runtime failures.
         var evaluated = new (string Name, string Script, string[] Expected)[]
         {
+            ("psbase count and key take distinct paths", """
+$h=@{Count=70}; $h.Count; $h.psbase.Count; $h['Count']; @{}.psbase.Count
+""", ["70", "1", "70", "0"]),
+            ("psbase reserved name and computed lookup", """
+$h=@{PSBASE='key'; Count=12}; $viewName='pSbAsE'; $property='cOuNt'
+$h.$viewName.$property; $h['psbase']; $h.psbase='updated'; $h['PSBASE']; $h.PSBASE.Count
+""", ["2", "key", "updated", "2"]),
+            ("psbase ordered key and value collisions", """
+$h=[ordered]@{Count=70;Keys='k';Values='v'}
+$h.Keys; $h.Values; $h.psbase.Keys -join ','; $h.psbase.Values -join ','; $h.psbase.Count
+""", ["k", "v", "Count,Keys,Values", "70,k,v", "3"]),
+            ("psbase saved view tracks mutations", """
+$h=@{Count=10; ContainsKey='shadow'}; $v=$h.psbase
+$v.Count; $h.ContainsKey; $v.ContainsKey('count'); $v.Add('two',2); $v.ContainsValue(2)
+$h['two']; $v.Count; $v.Remove('two'); $v.Count; $v.Clear(); $v.Count
+""", ["2", "shadow", "True", "True", "2", "3", "2", "0"]),
+            ("psbase ordinary keys and readonly assignment", """
+$h=@{Other='hidden'; IsReadOnly='key'}; $v=$h.psbase
+$h.IsReadOnly; $v.IsReadOnly; $v.IsFixedSize; $v.IsSynchronized; $null -eq $v.Other
+try { $v.Count=99 } catch { 'readonly' }; $v.Count; $h.ContainsKey('Count')
+""", ["key", "False", "False", "False", "True", "readonly", "2", "False"]),
+            ("psbase ordered methods live collection properties", """
+$h=[ordered]@{Keys=1;Values=2}; $v=$h.psbase; $keys=$v.Keys; $values=$v.Values
+$v.Insert(1,'new',3); $v.Keys -join ','; $keys -join ','; $values -join ','; $v.RemoveAt(0); $v.Keys -join ','
+""", ["Keys,new,Values", "Keys,new,Values", "1,3,2", "new,Values"]),
+            ("psbase case-sensitive dictionary key and view type", """
+$h=[hashtable]::new(); $h.Add('count',9); $h.Count; $h.count; $h.psbase.COUNT
+$v=$h.psbase; $v -is [hashtable]; $v.GetType().FullName; $v.ToString(); $null -eq $v['count']
+""", ["1", "9", "1", "False", "System.Management.Automation.PSObject", "System.Collections.Hashtable", "True"]),
+            ("psbase pipeline member selection", """
+$v=([ordered]@{Count=7;Keys=8;Values=9}).psbase
+$v | Select-Object -ExpandProperty Count
+($v | ForEach-Object -MemberName Keys) -join ','
+$v | Where-Object Count -eq 3 | ForEach-Object { $_.Count }
+""", ["3", "Count,Keys,Values", "3"]),
+            ("psbase bound clone and enumerator", """
+$h=@{Count=4}; $v=$h.psbase; $copy=$v.Clone(); $copy.Count=5; $h.Count; $copy.Count
+$it=$v.GetEnumerator(); $it.MoveNext(); $it.Key; $it.Value; $it.MoveNext()
+""", ["4", "5", "True", "Count", "4", "False"]),
             ("quoted and simple literal keys", """
 $h=@{word=1; 'content-type'=2; 'foo.bar'=3; '2*3'=4; '1,2'=5}
 $h['word','content-type','foo.bar','2*3','1,2'] -join ','

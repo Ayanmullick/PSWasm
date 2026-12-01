@@ -65,6 +65,8 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 ## Supported Scope
 
+PSWasm targets the latest PowerShell LTS for its browser-safe language features. For example, `'C'..'A'` produces the characters C, B, A. If a hashtable has a key named `Count`, `$map.Count` reads that key and `$map.psbase.Count` gives the number of entries. See [Language Support](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support) for the supported semantics and [Language parity](tests/LanguageParity/README.md) to compare native, managed, and WebAssembly results.
+
 The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, [splatting and argument forwarding](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#splatting), pipelines, and a limited set of .NET helpers. You can send errors down the pipeline with `2>&1` or suppress their output with `2>$null`. See [output streams and redirection](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#write-commands-and-streams). Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
 
 Single-quoted strings stay literal; double-quoted strings expand variables and subexpressions. Use `--` to pass a parameter name as positional text, as in `Write-Output -- -NoEnumerate`. See [strings and command arguments](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#expandable-strings) for quoting, escapes, and argument boundaries.
@@ -81,7 +83,7 @@ Functions also support `local:`, `script:`, `global:`, and `private:` declaratio
 
 Use `&` to invoke a script block or a registered command/function by name, or `.` to run a script block/function in the current scope. `return` accepts expressions, commands, and pipelines. See [binding, scope, and return behavior](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#control-flow-and-functions) for the browser-safe subset.
 
-Function parameters support multiline types and attributes, aliases, defaults, and ordered type constraints. See [parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations) for binding and syntax rules.
+Use `[CmdletBinding(PositionalBinding=$false)]` to require named arguments for parameters without an explicit position. Use `[Parameter(ValueFromRemainingArguments)]` to collect extra arguments. Function parameters also support multiline declarations, aliases, defaults, and ordered type constraints. See [parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations).
 
 Use `begin`, `process`, and `end` to initialize a function, handle each piped record, and emit a final result. Parameters can bind the whole record or one of its properties. See the [pipeline function example](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#pipeline-functions).
 

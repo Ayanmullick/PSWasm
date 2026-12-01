@@ -4,6 +4,7 @@ internal static class TypedVariableVerification
 {
     public static async ValueTask VerifyAsync()
     {
+        VerifyAutomaticVariableConstraints();
         // Expected records were independently recorded with native PowerShell 7.6.1.
         // Constraint failures use catch markers so coverage does not depend on localized error text.
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
@@ -350,6 +351,29 @@ $array=@(1); [int]$array[0]='2'; "type=$($array[0].GetType().Name)"; $array[0]='
             ("typed_parenthesized_variable_target", """
 ([int]$value)='2'; ($value)='3'; "value=$value;type=$($value.GetType().Name)"
 """, [new("Output", "value=3;type=Int32")]),
+            ("typed_cast_outside_parentheses_converts_both_optimized_result_and_storage", """
+function Set-Values { $x=$null; $v=([int]($local:x)='2'); "$v/$($v.GetType().Name)/$($x.GetType().Name)"; $x='word'; $x
+    [string]$s='3'; $v=([int]($s)+=2); "$v/$($v.GetType().Name)/$($s.GetType().Name)" }; Set-Values
+""", [new("Output", "2/Int32/Int32"), new("Output", "word"), new("Output", "5/Int32/String")]),
+            ("typed_cast_outside_parentheses_retains_dynamic_constraint", """
+function Set-Dynamic { . {}; $v=([int]($x)='2'); try { $x='bad' } catch { 'retained' }; "$v/$x/$($x.GetType().Name)" }; Set-Dynamic
+""", [new("Output", "retained"), new("Output", "2/2/Int32")]),
+            ("typed_nested_cast_after_conditional_assignment_uses_inner_constraint", """
+function Read-Conditional { if ($true) { $x='3' }; $v=([int]([string]$x)+='02'); "$v/$x/$($v.GetType().Name)/$($x.GetType().Name)" }; Read-Conditional
+""", [new("Output", "5/5/String/String")]),
+            ("typed_parenthesized_failed_transformation_resumes_after_ignored_error", """
+function Set-Invalid { $x=1; $ErrorActionPreference='Ignore'; [bool]($x)='bad'; "$x/$($Error[0].FullyQualifiedErrorId)" }; Set-Invalid
+""", [new("Output", "1/RuntimeException")]),
+            ("typed_cast_outside_parentheses_uninitialized_optimized_target", """
+function Set-Reserved { [int]($x)=2; 'after'; $x='later' }
+try { Set-Reserved } catch [System.Management.Automation.SessionStateUnauthorizedAccessException] { "$($_.FullyQualifiedErrorId)/$($_.TargetObject)" }
+$ErrorActionPreference='Ignore'; Set-Reserved; $Error[0].FullyQualifiedErrorId
+""", [new("Output", "VariableNotWritableRare/x"), new("Output", "after"), new("Output", "VariableNotWritableRare")]),
+            ("typed_nested_parenthesized_cast_on_optimized_and_dynamic_targets", """
+function Set-LocalValue { $x='3'; $v=([int]([string]$x)+='2'); "$v/$($v.GetType().Name)/$($x.GetType().Name)" }
+function Set-Dynamic { . {}; $x='3'; $v=([int]([string]$x)+='2'); "$v/$($v.GetType().Name)/$($x.GetType().Name)" }
+Set-LocalValue; Set-Dynamic
+""", [new("Output", "5/Int32/Int32"), new("Output", "5/String/String")]),
             ("typed_parenthesized_member_target", """
 $object=@{Value=1}; ([int]$object.Value)='2'; "type=$($object.Value.GetType().Name)"; ($object.Value)='word'; "later=$($object.Value)"
 """, [new("Output", "type=Int32"), new("Output", "later=word")]),
@@ -422,6 +446,28 @@ $original=[int[]]@(1,2); [object[]]$value=$original; $original[0]=9; "value=$($v
         if (failures.Count != 0)
         {
             throw new InvalidOperationException(string.Join(Environment.NewLine + Environment.NewLine, failures));
+        }
+    }
+
+    private static void VerifyAutomaticVariableConstraints()
+    {
+        var runtime = new PowerShellWasmRuntime();
+        foreach (var script in new[] {
+            "[int]$PSItem=1", "[object]$_=1", "[System.Object[]]$args=@()", "[string]$PSScriptRoot='site'",
+            "[int]$global:_=1", "[int]$script:input=1", "[int][object]$_=1", "[int]($local:_)=2",
+            "function Accept([int]$_) {}", "[int]$_++", "[void](Write-Output 1)"
+        }) runtime.Parse(script);
+
+        foreach (var script in new[] {
+            "function Unused { [int]$_=2 }", "[string]$private:input='x'", "[int]$LOCAL:_+=1",
+            "++[int]$_", "([int]$_)=2", "[string]$this,$v=1,2", "[array]$args=@(1)",
+            "[object][int]$_=1", "[object]$PSBoundParameters=1", "[object]$MyInvocation=1",
+            "[string]$PSCmdlet=1", "[int]$PSCommandPath=1", "[void]$a=1", "function Bad([void]$a) {}"
+        })
+        {
+            try { runtime.Parse(script); }
+            catch (InvalidOperationException error) when (error.Message.Contains("Automatic variable") || error.Message.Contains("void")) { continue; }
+            throw new InvalidOperationException($"Expected a constraint error while parsing: {script}");
         }
     }
 

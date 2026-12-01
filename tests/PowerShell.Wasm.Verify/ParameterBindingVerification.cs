@@ -4,6 +4,127 @@ internal static class ParameterBindingVerification
 {
     public static async ValueTask VerifyAsync()
     {
+        await VerifyAsync("CmdletBinding positional policy with remaining, named and pipeline arguments", """
+function Read-Named { [CmdletBinding(PositionalBinding=$false)] param($Name, [Parameter(ValueFromRemainingArguments)][string[]]$Tail)
+    "$Name/$($Tail -join ',')" }
+Read-Named a b
+Read-Named -Name fixed extra
+function Read-Ordered { [CmdletBinding(PositionalBinding=$false)]
+    param($Named, [Parameter(Position=4)]$Last, [Parameter(Position=0)]$First) "$First/$Last/$Named" }
+Read-Ordered a b -Named c
+try { Read-Ordered a b c } catch { $_.FullyQualifiedErrorId }
+try { Read-Ordered -Unknown x } catch { $_.FullyQualifiedErrorId }
+function Read-Row { [CmdletBinding(PositionalBinding=$false)]
+    param([Parameter(ValueFromPipeline)]$Row, [Parameter(Position=0)]$Tag, [Parameter(ValueFromRemainingArguments)]$Rest)
+    process { "$Row/$Tag/$($Rest -join ',')" } }
+'a','b' | Read-Row label x y
+function Read-Automatic { [CmdletBinding(PositionalBinding=$true)] param($First, $Second) "$First/$Second" }
+Read-Automatic a b
+& { [CmdletBinding(PositionalBinding=$false)]param($Name, [Parameter(ValueFromRemainingArguments)]$Tail) "$Name/$($Tail -join ',')" } a b
+""", ["/a,b", "fixed/extra", "a/b/c", "PositionalParameterNotFound,Read-Ordered", "NamedParameterNotFound,Read-Ordered",
+            "a/label/x,y", "b/label/x,y", "a/b", "/a,b"]);
+
+        await VerifyAsync("CmdletBinding named sets and explicitly positioned switches", """
+function Read-Set { [CmdletBinding(PositionalBinding=$true)]
+    param([Parameter(ParameterSetName='Only')]$Name,[Parameter(ValueFromRemainingArguments)]$Rest) "$Name/$($Rest -join ',')" }
+Read-Set a b
+Read-Set -Name fixed a b
+function Read-Switch { [CmdletBinding(PositionalBinding=$false)]
+    param([Parameter(Position=0)][switch]$Flag,[Parameter(ValueFromRemainingArguments)]$Rest) "$Flag/$($Rest -join ',')" }
+Read-Switch $true x
+Read-Switch $false y
+Read-Switch -Flag z
+Read-Switch $null x
+try { Read-Switch 1 x } catch { $_.FullyQualifiedErrorId }
+""", ["/a,b", "fixed/a,b", "True/x", "False/y", "True/z", "False/x", "ParameterArgumentTransformationError,Read-Switch"]);
+
+        await VerifyAsync("remaining arguments after named and positional binding", """
+function Read-Tail { param([Alias('t')][Parameter(ValueFromRemainingArguments)][string[]]$Tail, $First)
+    "$First|$($Tail -join '/')|$($PSBoundParameters.ContainsKey('Tail'))|$($args.Count)" }
+Read-Tail
+Read-Tail first
+Read-Tail first a b c
+Read-Tail -First x a b
+Read-Tail -t a,b c
+Read-Tail -unknown:2 x y z
+$named=@{extra=3}; Read-Tail first word @named more
+try { Read-Tail -t explicit -First f excess } catch { $_.FullyQualifiedErrorId }
+try { Read-Tail -t explicit -other x } catch { $_.FullyQualifiedErrorId }
+""", ["||False|0", "first||False|0", "first|a/b/c|True|0", "x|a/b|True|0", "c|a/b|True|0",
+            "y|-unknown:/2/x/z|True|0", "first|word/more/-extra:/3|True|0",
+            "PositionalParameterNotFound,Read-Tail", "NamedParameterNotFound,Read-Tail"]);
+
+        await VerifyAsync("remaining argument scalar and collection conversions", """
+function Read-Values { param([Parameter(ValueFromRemainingArguments)]$Values) "$($Values.GetType().Name):$($Values.Count)" }
+function Read-Strings { param([Parameter(ValueFromRemainingArguments)][string[]]$Values) "$($Values.Count):$($Values -join '|')" }
+function Read-Ints { param([Parameter(ValueFromRemainingArguments)][int[]]$Values) "$($Values.GetType().Name):$($Values -join '|')" }
+function Read-Text { param([Parameter(ValueFromRemainingArguments)][string]$Text) $Text }
+Read-Values singleton
+Read-Values (1,2)
+[string[]]$strings='a','b'; Read-Values $strings
+Read-Strings $null; Read-Strings @()
+$OFS='+'; Read-Strings (1,2) (3,4); Read-Text one two
+Read-Ints 1 '2' 3; Read-Ints (4,5)
+try { Read-Ints (1,2) 3 } catch { $_.FullyQualifiedErrorId }
+try { Read-Text (1,2) } catch { $_.FullyQualifiedErrorId }
+""", ["List`1:1", "Object[]:2", "String[]:2", "1:", "0:", "2:1+2|3+4", "one+two",
+            "Int32[]:1|2|3", "Int32[]:4|5", "ParameterArgumentTransformationError,Read-Ints", "ParameterArgumentTransformationError,Read-Text"]);
+
+        await VerifyAsync("remaining argument positions defaults and duplicate collectors", """
+function Read-Position {param([Parameter(ValueFromRemainingArguments,Position=0)]$Rest,
+    [Parameter(Position=3)]$Third,[Parameter(Position=1)]$First,$Named) "$First,$Third,$Named,$($Rest -join '|')" }
+Read-Position a b c d
+function Read-Default {param([Parameter(ValueFromRemainingArguments)]$Rest='default') "$Rest/$($PSBoundParameters.Count)"}
+Read-Default
+function Find-Tail {param([Parameter(ValueFromRemainingArguments)]$One,[Parameter(ValueFromRemainingArguments)]$Two)
+    "$One/$Two" }
+Find-Tail
+Find-Tail -Two x y
+try { Find-Tail a } catch { $_.FullyQualifiedErrorId }
+function Read-False {param([Parameter(ValueFromRemainingArguments=$false)]$Value) $Value}
+Read-False a; try { Read-False a b } catch { $_.FullyQualifiedErrorId }
+""", ["a,b,,c|d", "default/0", "/", "y/x", "AmbiguousParameterSet,Find-Tail", "a", "PositionalParameterNotFound,Read-False"]);
+
+        await VerifyAsync("remaining arguments with pipeline binding and forwarded unknown names", """
+function Process-Row { param([Parameter(ValueFromPipeline)]$Row,[Parameter(ValueFromRemainingArguments)][string[]]$Rest)
+    process { "$Row/$($Rest -join '|')" } }
+1,2 | Process-Row -Rest x,y
+function Read-Row {param([Parameter(ValueFromRemainingArguments,ValueFromPipeline)][string[]]$Rest)
+    process { $Rest -join '|' } }
+'a','b' | Read-Row
+function Show-Forwarded([switch]$Flag,$Name) { "$Flag/$Name/$($args -join '|')" }
+function Capture-Tail {param([Parameter(ValueFromRemainingArguments)]$Rest) Show-Forwarded @Rest}
+Capture-Tail -Flag x
+""", ["1/x|y", "2/x|y", "a", "b", "False/-Flag/x"]);
+
+        await VerifyAsync("switch values are distinct from booleans", """
+function Show-Flag([switch]$Flag) {
+    "$($Flag.IsPresent)|$($Flag -is [switch])|$($Flag -is [bool])|$($PSBoundParameters.ContainsKey('Flag'))"
+}
+function Forward-Flag([switch]$Flag) { Show-Flag @PSBoundParameters }
+Forward-Flag; Forward-Flag -Flag; Forward-Flag -Flag:$false
+$off = [switch]$null
+$off.GetType().FullName; $off.ToBool(); $off -eq $false; $false -eq $off; $off -eq 0
+if ($off) { 'wrong' } else { 'absent' }
+Write-Verbose hidden -Verbose:$off
+function Receive-Bool([bool]$Flag) { $Flag -is [bool]; $Flag }
+Receive-Bool $off
+try { [switch]1 } catch { 'invalid-number' }
+try { [switch]'false' } catch { 'invalid-string' }
+""", ["False|True|False|False", "True|True|False|True", "False|True|False|True",
+            "System.Management.Automation.SwitchParameter", "False", "True", "True", "False", "absent", "True", "False",
+            "invalid-number", "invalid-string"]);
+
+        await VerifyAsync("switch arrays and allowlisted members", """
+$flags = [switch[]]@($true, $false)
+$flags[0] = $false
+$flags -is [switch[]]; $flags -is [bool[]]; $flags[0].IsPresent
+($flags * 2).GetType().Name; $flags[0] | ConvertTo-Json -Compress
+[switch]::new($true).ToString(); [switch]::Present.Equals($true); [switch]::Present.GetHashCode()
+try { $flags[1] = 1 } catch { 'invalid-element' }
+$flags[1].IsPresent
+""", ["True", "False", "False", "SwitchParameter[]", "{\"IsPresent\":false}", "True", "True", "1", "invalid-element", "False"]);
+
         await VerifyAsync("switches and positional order", """
 function Show-Binding {
     param([switch]$Flag, $Name='default', $Value='fallback')

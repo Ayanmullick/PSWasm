@@ -7,11 +7,17 @@ namespace PSWasm.Language;
 // retain attribute-based conversion. Analyze only a new local scope, never a pipeline callback or a dotted invocation.
 internal sealed class PowerShellWasmVariableAnalysis
 {
+    internal sealed class LocalSlots : Dictionary<string, string>
+    {
+        internal LocalSlots() : base(StringComparer.OrdinalIgnoreCase) { }
+        internal HashSet<CastExpressionAst> PossiblyUnassignedReads { get; } = new(ReferenceEqualityComparer.Instance);
+    }
+
     private sealed class Block
     {
         internal readonly List<Block> Next = [];
         internal readonly List<Block> Previous = [];
-        internal readonly List<(string Name, string? Type)> Writes = [];
+        internal readonly List<(string Name, string? Type, CastExpressionAst? Read)> Accesses = [];
         internal HashSet<string>? Assigned;
 
         internal void Connect(Block target)
@@ -24,13 +30,13 @@ internal sealed class PowerShellWasmVariableAnalysis
 
     private readonly Block _entry = new();
     private Block _current;
-    private readonly Stack<(Block Break, Block Continue)> _loops = new();
+    private readonly Stack<(string? Label, Block Break, Block Continue)> _loops = new();
     private readonly HashSet<string> _dynamic = new(StringComparer.OrdinalIgnoreCase);
     private bool _disabled;
 
     private PowerShellWasmVariableAnalysis() => _current = _entry;
 
-    internal static IReadOnlyDictionary<string, string> Analyze(
+    internal static LocalSlots Analyze(
         ScriptAst body, IReadOnlyList<ParameterDeclarationAst>? parameters = null)
     {
         var analysis = new PowerShellWasmVariableAnalysis();
@@ -43,9 +49,9 @@ internal sealed class PowerShellWasmVariableAnalysis
         return analysis.Finish();
     }
 
-    private IReadOnlyDictionary<string, string> Finish()
+    private LocalSlots Finish()
     {
-        var types = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var types = new LocalSlots();
         if (_disabled) return types;
         var visited = new HashSet<Block>();
         var blocks = new List<Block>();
@@ -64,8 +70,13 @@ internal sealed class PowerShellWasmVariableAnalysis
                 ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(predecessors[0].Assigned!, StringComparer.OrdinalIgnoreCase);
             foreach (var previous in predecessors.Skip(1)) assigned.IntersectWith(previous.Assigned!);
-            foreach (var (name, type) in block.Writes)
+            foreach (var (name, type, read) in block.Accesses)
             {
+                if (read is not null)
+                {
+                    if (!assigned.Contains(name)) types.PossiblyUnassignedReads.Add(read);
+                    continue;
+                }
                 if (!types.TryGetValue(name, out var existing)) types[name] = type ?? "object";
                 else if (type is not null && !type.Equals(existing, StringComparison.OrdinalIgnoreCase) ||
                     type is null && !assigned.Contains(name) && existing != "object") _dynamic.Add(name);
@@ -106,7 +117,7 @@ internal sealed class PowerShellWasmVariableAnalysis
                 catch (InvalidOperationException) { _dynamic.Add(local); }
             }
         }
-        _current.Writes.Add((local, normalized));
+        _current.Accesses.Add((local, normalized, null));
     }
 
     private void Target(ExpressionAst target)
@@ -161,22 +172,32 @@ internal sealed class PowerShellWasmVariableAnalysis
                 break;
             case IfStatementAst s: If(s); break;
             case TryStatementAst s: Try(s); break;
-            case WhileStatementAst s: Loop(() => Expression(s.Condition), () => Script(s.Body)); break;
+            case WhileStatementAst s: Loop(s.Label, () => Expression(s.Condition), () => Script(s.Body)); break;
             case ForStatementAst s:
                 if (s.Initializer is not null) Statement(s.Initializer);
-                Loop(s.Condition is null ? null : () => Expression(s.Condition), () => Script(s.Body), s.Iterator);
+                Loop(s.Label, s.Condition is null ? null : () => Expression(s.Condition), () => Script(s.Body), s.Iterator);
                 break;
             case ForEachStatementAst s:
                 var after = new Block();
-                Loop(() => { Expression(s.Collection); _current.Connect(after); Write(s.VariableName); }, () => Script(s.Body));
+                Loop(s.Label, () => { Expression(s.Collection); _current.Connect(after); Write(s.VariableName); }, () => Script(s.Body));
                 _current.Connect(after); _current = after;
                 break;
             case DoWhileStatementAst s: DoLoop(s); break;
             case SwitchStatementAst s: Switch(s); break;
             case ReturnStatementAst s: if (s.Expression is not null) Expression(s.Expression); _current = new Block(); break;
             case ThrowStatementAst s: if (s.Expression is not null) Expression(s.Expression); _current = new Block(); break;
-            case BreakStatementAst: if (_loops.TryPeek(out var breakLoop)) _current.Connect(breakLoop.Break); _current = new Block(); break;
-            case ContinueStatementAst: if (_loops.TryPeek(out var continueLoop)) _current.Connect(continueLoop.Continue); _current = new Block(); break;
+            case LoopControlStatementAst s:
+                // VariableAnalysis.BreakOrContinue follows only statically identifiable loop targets.
+                // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/VariableAnalysis.cs#L1402-L1437
+                if (s.Label is not null) Expression(s.Label);
+                foreach (var loop in _loops)
+                {
+                    if (s.ConstantLabel is not { } label || label.Length != 0 && !label.Equals(loop.Label, StringComparison.OrdinalIgnoreCase)) continue;
+                    _current.Connect(s is BreakStatementAst ? loop.Break : loop.Continue);
+                    break;
+                }
+                _current = new Block();
+                break;
             case FunctionDefinitionStatementAst or ParamBlockStatementAst or MetadataAttributeStatementAst: break;
         }
     }
@@ -214,7 +235,7 @@ internal sealed class PowerShellWasmVariableAnalysis
         _current = after;
     }
 
-    private void Loop(Action? condition, Action body, StatementAst? iterator = null)
+    private void Loop(string? label, Action? condition, Action body, StatementAst? iterator = null)
     {
         var repeat = new Block(); var test = iterator is null ? repeat : new Block();
         _current.Connect(test);
@@ -222,21 +243,21 @@ internal sealed class PowerShellWasmVariableAnalysis
         _current = test;
         var start = new Block(); var after = new Block();
         if (condition is not null) { condition(); _current.Connect(after); }
-        _loops.Push((after, repeat)); _current.Connect(start); _current = start;
+        _loops.Push((label, after, repeat)); _current.Connect(start); _current = start;
         body(); _current.Connect(repeat); _loops.Pop(); _current = after;
     }
 
     private void DoLoop(DoWhileStatementAst statement)
     {
         var body = new Block(); var test = new Block(); var after = new Block();
-        _current.Connect(body); _current = body; _loops.Push((after, test));
+        _current.Connect(body); _current = body; _loops.Push((statement.Label, after, test));
         Script(statement.Body); _current.Connect(test); _current = test; Expression(statement.Condition);
         _current.Connect(after); _current.Connect(body); _loops.Pop(); _current = after;
     }
 
     private void Switch(SwitchStatementAst statement)
     {
-        Loop(() => Expression(statement.Input), () =>
+        Loop(statement.Label, () => Expression(statement.Input), () =>
         {
             var after = new Block();
             foreach (var clause in statement.Clauses)
@@ -296,6 +317,11 @@ internal sealed class PowerShellWasmVariableAnalysis
             case CommandStringExpressionAst e: foreach (var part in e.Parts) Expression(part); break;
             case HashtableExpressionAst e: foreach (var item in e.Entries) { Expression(item.Key); Expression(item.Value); } break;
             case TypedHashtableExpressionAst e: Expression(e.Hashtable); break;
+            // The compiler can elide a cast on a variable target only when this occurrence has a tuple index.
+            // https://github.com/PowerShell/PowerShell/blob/767990ba06f8579d69f99eec46057541374aa892/src/System.Management.Automation/engine/parser/ast.cs#L7970-L7981
+            case CastExpressionAst { Operand: VariableExpressionAst { IsEnvironment: false } v } e:
+                if (LocalName(v.Name) is { } localName) _current.Accesses.Add((localName, null, e));
+                break;
             case CastExpressionAst e: Expression(e.Operand); break;
             case MemberAccessExpressionAst e: Expression(e.Target); break;
             case ComputedMemberAccessExpressionAst e: Expression(e.Target); Expression(e.MemberName); break;
@@ -324,7 +350,7 @@ internal sealed class PowerShellWasmVariableAnalysis
                     if (e.Value[index] != '$' || e.LiteralDollarOffsets?.Contains(index) == true) continue;
                     if (PowerShellWasmParser.TryReadExpandableSubexpression(e.Value, index, out var script, out var next))
                     {
-                        Script(new PowerShellWasmParser().Parse(script, e.IsInCatch, e.IsInFinally)); index = next - 1;
+                        Script(new PowerShellWasmParser().Parse(script, e.IsInCatch, e.IsInFinally, finallyLoopLabels: e.FinallyLoopLabels)); index = next - 1;
                     }
                     else if (e.Value.AsSpan(index + 1).StartsWith("private:", StringComparison.OrdinalIgnoreCase) ||
                         e.Value.AsSpan(index + 1).StartsWith("{private:", StringComparison.OrdinalIgnoreCase)) _disabled = true;
