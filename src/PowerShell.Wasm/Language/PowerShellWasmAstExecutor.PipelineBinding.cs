@@ -6,13 +6,13 @@ namespace PSWasm.Language;
 internal sealed partial class PowerShellWasmAstExecutor
 {
     private sealed record PipelineParameterBinding(string CommandName, ParameterDeclarationAst[] Candidates,
-        Dictionary<string, object?> InitialValues, Dictionary<string, object?> BoundParameters)
+        Dictionary<string, object?> InitialValues, Dictionary<string, object?> BoundParameters, ParameterSetSelection? ParameterSets)
     {
         public HashSet<ParameterDeclarationAst> BoundThisRecord { get; } = [];
     }
 
     private PipelineParameterBinding? CreatePipelineParameterBinding(PowerShellWasmScriptFunction function,
-        Dictionary<string, object?> locals)
+        Dictionary<string, object?> locals, ParameterSetSelection? parameterSets)
     {
         if (!function.Body.UsesCmdletBinding &&
             !function.Parameters.Any(p => p.ValueFromPipeline || p.ValueFromPipelineByPropertyName)) return null;
@@ -21,7 +21,7 @@ internal sealed partial class PowerShellWasmAstExecutor
         var candidates = function.Parameters.Reverse().Where(p =>
             (p.ValueFromPipeline || p.ValueFromPipelineByPropertyName) && !bound.ContainsKey(p.Name)).ToArray();
         var defaults = candidates.ToDictionary(p => p.Name, p => executionContext.GetRawVariable(p.Name), StringComparer.OrdinalIgnoreCase);
-        return new(function.Name, candidates, defaults, bound);
+        return new(function.Name, candidates, defaults, bound, parameterSets);
     }
 
     // Adapt CmdletParameterBinderController's four binding passes. Only eligible, explicitly unbound parameters
@@ -33,69 +33,85 @@ internal sealed partial class PowerShellWasmAstExecutor
         foreach (var p in binding.BoundThisRecord)
             executionContext.SetParameterVariable(p, binding.InitialValues.GetValueOrDefault(p.Name), retainConstraint: true);
         binding.BoundThisRecord.Clear();
+        binding.ParameterSets?.StartRecord();
 
         foreach (var (byProperty, coerce) in PipelineBindingPasses)
-        foreach (var p in binding.Candidates)
         {
-            if (binding.BoundThisRecord.Contains(p) || !(byProperty ? p.ValueFromPipelineByPropertyName : p.ValueFromPipeline))
-                continue;
-            var value = input;
-            if (byProperty && !TryGetPipelineProperty(input, p, out value)) continue;
-
-            var original = value;
-            try
+            bool AtPass(ParameterSetAttribute a) => byProperty ? a.ByProperty : a.ByValue;
+            var eligible = binding.Candidates.Where(p => !binding.BoundThisRecord.Contains(p) &&
+                (binding.ParameterSets?.Allows(p, AtPass) ?? (byProperty ? p.ValueFromPipelineByPropertyName : p.ValueFromPipeline))).ToArray();
+            foreach (var group in binding.ParameterSets?.PipelineGroups(eligible, AtPass) ?? [eligible])
             {
-                if (!coerce && p.TypeName is not null)
+                var countBeforePass = binding.BoundThisRecord.Count;
+                foreach (var p in group)
                 {
-                    if (!TryBindParameterWithoutCoercion(p.TypeName, ref original, out value)) continue;
-                }
-                else if (coerce)
-                {
-                    // A pipeline array cannot be coerced into a scalar string as if it were command-line text.
-                    if (value is IList && NormalizeCastTypeName(p.TypeName ?? "object") == "string")
-                        throw new InvalidCastException("Cannot convert value to type System.String.");
-                    value = ConvertParameterValue(p, value, hasValue: true);
-                }
-            }
-            catch (Exception e) when (e is InvalidOperationException or InvalidCastException or ArgumentException or FormatException or OverflowException)
-            {
-                if (!byProperty) continue;
-                var detail = e.Message;
-                var cause = e.GetBaseException();
-                if (cause is FormatException or OverflowException && p.TypeName is { } type &&
-                    PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var fullType))
-                {
-                    // PowerShell reports the original argument, including any characters considered as numeric suffixes.
-                    var reason = cause is FormatException && value is string text &&
-                        NormalizeCastTypeName(type) is "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or
-                            "long" or "ulong" or "float" or "double" or "decimal" or "bigint"
-                        ? $"The input string '{text}' was not in a correct format." : cause.Message;
-                    detail = $"Cannot convert value \"{ToInvariantString(value)}\" to type \"{fullType}\". Error: \"{reason}\"";
-                }
-                await WritePipelineBindingErrorAsync(binding, input, "ParameterArgumentTransformationError",
-                    "ParameterBindingArgumentTransformationException",
-                    $"Cannot process argument transformation on parameter '{p.Name}'. {detail}", token);
-                return false;
-            }
+                    var value = input;
+                    if (byProperty && !TryGetPipelineProperty(input, p, out value)) continue;
 
-            if (GetInvalidSetValue(p, value) is { } invalid)
-            {
-                var message = $"Cannot validate argument on parameter '{p.Name}'. The argument \"{invalid}\" does not belong to the set " +
-                    $"\"{string.Join(",", p.ValidateSet)}\" specified by the ValidateSet attribute. Supply an argument that is in the set and then try the command again.";
-                await WritePipelineBindingErrorAsync(binding, input, "ParameterArgumentValidationError", "ParameterBindingValidationException", message, token);
-                return false;
-            }
+                    var original = value;
+                    try
+                    {
+                        if (!coerce && p.TypeName is not null)
+                        {
+                            if (!TryBindParameterWithoutCoercion(p.TypeName, ref original, out value)) continue;
+                        }
+                        else if (coerce)
+                        {
+                            // A pipeline array cannot be coerced into a scalar string as if it were command-line text.
+                            if (value is IList && NormalizeCastTypeName(p.TypeName ?? "object") == "string")
+                                throw new InvalidCastException("Cannot convert value to type System.String.");
+                            value = ConvertParameterValue(p, value, hasValue: true);
+                        }
+                    }
+                    catch (Exception e) when (IsParameterConversionError(e))
+                    {
+                        if (!byProperty) continue;
+                        await WritePipelineBindingErrorAsync(binding, input, "ParameterArgumentTransformationError",
+                            "ParameterBindingArgumentTransformationException", ParameterTransformationError(p, value, e), token);
+                        return false;
+                    }
 
-            executionContext.SetParameterVariable(p, value, retainConstraint: true);
-            binding.BoundParameters[p.Name] = value;
-            binding.BoundThisRecord.Add(p);
+                    if (binding.ParameterSets?.Narrow(p, AtPass) == false) return await AmbiguousAsync();
+                    if (ParameterValidationError(p, value) is { } message)
+                    {
+                        await WritePipelineBindingErrorAsync(binding, input, "ParameterArgumentValidationError", "ParameterBindingValidationException", message, token);
+                        return false;
+                    }
+                    if (MandatoryArgumentError(p, value) is { } mandatory)
+                    {
+                        await WritePipelineBindingErrorAsync(binding, input, mandatory.Id, "ParameterBindingValidationException", mandatory.Message, token);
+                        return false;
+                    }
+
+                    executionContext.SetParameterVariable(p, value, retainConstraint: true);
+                    binding.BoundParameters[p.Name] = value;
+                    binding.BoundThisRecord.Add(p);
+                }
+                if (binding.BoundThisRecord.Count > countBeforePass) break;
+            }
         }
-        if (binding.BoundThisRecord.Count != 0) return true;
+        if (binding.ParameterSets?.Finish(binding.Candidates, binding.BoundThisRecord.Contains, pipelinePending: false, begin: false) == false)
+            return await AmbiguousAsync();
+        if (binding.BoundThisRecord.Count != 0)
+        {
+            var missing = binding.Candidates.Reverse().Where(p => p.IsMandatoryInSet(binding.ParameterSets?.Selected) &&
+                !binding.BoundThisRecord.Contains(p)).Select(p => p.Name).ToArray();
+            if (missing.Length == 0) return true;
+            await WritePipelineBindingErrorAsync(binding, input, "InputObjectMissingMandatory", "ParameterBindingException",
+                $"The input object cannot be bound because it did not contain the information required to bind all mandatory parameters:  {string.Join(" ", missing)}", token);
+            return false;
+        }
 
         await WritePipelineBindingErrorAsync(binding, input, "InputObjectNotBound", "ParameterBindingException",
             "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
             "or the input and its properties do not match any of the parameters that take pipeline input.", token);
         return false;
+
+        async ValueTask<bool> AmbiguousAsync()
+        {
+            await WritePipelineBindingErrorAsync(binding, input, "AmbiguousParameterSet", "ParameterBindingException", AmbiguousSetMessage, token);
+            return false;
+        }
     }
 
     private static readonly (bool ByProperty, bool Coerce)[] PipelineBindingPasses =
@@ -104,7 +120,7 @@ internal sealed partial class PowerShellWasmAstExecutor
     private ValueTask WritePipelineBindingErrorAsync(PipelineParameterBinding binding, object? input, string id,
         string exceptionType, string message, CancellationToken token) =>
         executionContext.WritePipelineBindingErrorAsync(binding.CommandName == "&" ? id : id + "," + binding.CommandName,
-            exceptionType, message, input, token);
+            exceptionType, message, input, token, scriptParameter: true);
 
     private static bool TryGetPipelineProperty(object? input, ParameterDeclarationAst parameter, out object? value)
     {

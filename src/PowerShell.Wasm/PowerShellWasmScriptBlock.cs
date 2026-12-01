@@ -28,6 +28,7 @@ public sealed class PowerShellWasmScriptBlock
     }
 
     internal IReadOnlyList<ParameterDeclarationAst> Parameters { get; }
+    internal bool UsesCmdletBinding { get; init; }
     internal string? SourceText { get; }
 
     // A script block's string form is its body source, without its surrounding braces.

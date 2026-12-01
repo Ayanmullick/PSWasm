@@ -87,7 +87,7 @@ internal static class PowerShellWasmWildcardPattern
                 elements.Add(new(ElementKind.Literal, caseSensitive ? character : culture.TextInfo.ToLower(character)));
             escaped = character == '`' && !escaped;
         }
-        if (inSet) throw InvalidPattern(pattern);
+        if (inSet) throw new InvalidPatternException(pattern);
         // Native compatibility: a lone backtick matches empty; a dangling backtick in a longer pattern is literal.
         if (escaped && pattern.Length != 1) elements.Add(new(ElementKind.Literal, '`'));
         return elements;
@@ -103,7 +103,7 @@ internal static class PowerShellWasmWildcardPattern
             if (index + 2 < characters.Count && characters[index + 1].RangeOperator)
             {
                 var end = characters[index + 2].Value;
-                if (start > end) throw InvalidPattern(pattern);
+                if (start > end) throw new InvalidPatternException(pattern);
                 expression.Append('-');
                 AppendCharacter(expression, end);
                 index += 2;
@@ -113,12 +113,12 @@ internal static class PowerShellWasmWildcardPattern
         // As upstream, use BCL character classes for culture-sensitive set/range matching; ! and ^ are literals.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/regex.cs#L1234-L1327
         try { return new Regex(expression.ToString(), caseSensitive ? RegexOptions.Singleline : RegexOptions.Singleline | RegexOptions.IgnoreCase); }
-        catch (ArgumentException) { throw InvalidPattern(pattern); }
+        catch (ArgumentException) { throw new InvalidPatternException(pattern); }
     }
 
     private static void AppendCharacter(StringBuilder expression, char character) =>
         expression.Append("\\u").Append(((int)character).ToString("X4", CultureInfo.InvariantCulture));
 
-    private static InvalidOperationException InvalidPattern(string pattern) =>
-        new($"The specified wildcard character pattern is not valid: {pattern}");
+    internal sealed class InvalidPatternException(string pattern)
+        : InvalidOperationException($"The specified wildcard character pattern is not valid: {pattern}") { }
 }

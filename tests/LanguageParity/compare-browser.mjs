@@ -6,17 +6,19 @@ export async function compareBrowserParity(report, executePowerShellResult, crea
   }
 
   const failures = []
-  for (const { name, script, expected, parseErrorIds } of report.cases) {
+  for (const { name, script, expected, parseErrorIds, termination } of report.cases) {
     try {
-      if (parseErrorIds) {
+      if (parseErrorIds || termination) {
         const session = await createPowerShellSession()
         try {
           await session.execute(report.parseMarker.initialize)
-          let rejected = false
-          try { await session.execute(script) } catch { rejected = true }
+          let errorMessage
+          try { await session.execute(script) } catch (error) { errorMessage = error?.message ?? String(error) }
           const { records } = await session.executeResult(report.parseMarker.observe)
-          if (!rejected || records.length !== 1 || records[0].stream !== 'Output' || records[0].text !== report.parseMarker.expected) {
-            failures.push({ name, parseErrorIds, rejected, marker: records })
+          const expectedMarker = termination?.expectedMarker ?? report.parseMarker.expected
+          if (errorMessage === undefined || (termination?.message !== undefined && termination.message !== errorMessage) ||
+              records.length !== 1 || records[0].stream !== 'Output' || records[0].text !== expectedMarker) {
+            failures.push({ name, parseErrorIds, termination, errorMessage, marker: records })
           }
         } finally {
           await session.dispose()

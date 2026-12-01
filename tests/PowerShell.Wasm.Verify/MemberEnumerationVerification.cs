@@ -9,6 +9,16 @@ internal static class MemberEnumerationVerification
         // The final two cycle guards are runtime safety assertions, not native compatibility claims.
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
         {
+            ("direct and enumerated null receivers retain the native statement error", """
+$ErrorActionPreference='SilentlyContinue'; $prior='kept'; $prior=$null.ToString()
+"$?/$prior/$($Error[0].FullyQualifiedErrorId)"
+try { ('a',$null).ToUpperInvariant() } catch [System.Management.Automation.RuntimeException] {
+    "$($_.Exception.GetType().FullName)/$($_.FullyQualifiedErrorId)/$($null -eq $_.TargetObject)/$($_.Exception.Message)"
+}
+${prior}?.ToUpperInvariant()
+""", [new("Output", "False/kept/InvokeMethodOnNull"),
+                new("Output", "System.Management.Automation.RuntimeException/InvokeMethodOnNull/True/You cannot call a method on a null-valued expression."),
+                new("Output", "KEPT")]),
             ("member_property_simple", """
 $a=@([pscustomobject]@{Name='a'},[pscustomobject]@{Name='b'});$r=$a.Name;"value=$($r -join ',');count=$($r.Count);array=$($r -is [array])"
 """, [new("Output", "value=a,b;count=2;array=True")]),

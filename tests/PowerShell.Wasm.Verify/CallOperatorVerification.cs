@@ -172,16 +172,12 @@ $block = {
         // These targets must fail within the registry; the operator must not parse command text or invoke host tools.
         foreach (var script in new[] { "& $null", "& ''", "& 'Write-Output unexpected'", "& 'Get-Process'", "& './missing.ps1'" })
         {
-            try
-            {
-                await new PowerShellWasmRuntime().ExecuteAsync(script);
-            }
-            catch (InvalidOperationException)
-            {
-                continue;
-            }
-
-            throw new InvalidOperationException($"Call operator unexpectedly accepted an invalid browser target: {script}");
+            var runtime = new PowerShellWasmRuntime();
+            var id = script is "& $null" or "& ''" ? "BadExpression" : "CommandNotFoundException";
+            var result = await runtime.ExecuteAsync(script + "; $Error[0].FullyQualifiedErrorId");
+            if (result.Records.Count != 2 || result.Records[0].Stream != "Error" ||
+                result.Records[1] != new PowerShellWasmOutputRecord("Output", id))
+                throw new InvalidOperationException($"Unexpected error handling for {script}: {result.Text}");
         }
     }
 

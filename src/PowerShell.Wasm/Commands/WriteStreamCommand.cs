@@ -1,7 +1,12 @@
+using System.Collections;
+using PSWasm.Language;
+
 namespace PSWasm.Commands;
 
 internal sealed class WriteStreamCommand(string streamName, params string[] parameterNames) : IPowerShellWasmPipelineCommand
 {
+    public IReadOnlyCollection<string> SwitchParameters => streamName == "Host" ? ["NoNewline"] : [];
+
     public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput) =>
         context.Arguments.Count == 0 && !parameterNames.Any(context.Parameters.ContainsKey)
             ? new PowerShellWasmPerRecordProcessor(this, context, hasPipelineInput)
@@ -9,17 +14,22 @@ internal sealed class WriteStreamCommand(string streamName, params string[] para
 
     public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
-        var message = GetMessage(context);
-
         if (streamName.Equals("Host", StringComparison.OrdinalIgnoreCase))
         {
-            await context.ExecutionContext.WriteHostAsync(message, cancellationToken);
+            var separator = HostObjectText(context.Parameters.GetValueOrDefault("Separator", " "));
+            var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            var hostMessage = GetMessage(context, separator, item => FormatHostObject(item, separator, active));
+            await context.ExecutionContext.WriteHostAsync(hostMessage, cancellationToken);
+            return;
         }
-        else if (streamName.Equals("Information", StringComparison.OrdinalIgnoreCase))
+
+        var message = GetMessage(context, " ", PowerShellWasmCommandUtilities.ToInvariantString);
+        if (streamName.Equals("Information", StringComparison.OrdinalIgnoreCase))
         {
             var input = context.Arguments.Count > 0 ? context.Arguments : context.PipelineInput;
             var data = context.Parameters.GetValueOrDefault("MessageData", context.Parameters.GetValueOrDefault("Message",
                 input.Count == 1 ? input[0] : message));
+            data = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(data));
             var tags = context.Parameters.TryGetValue("Tags", out var tagValue)
                 ? PowerShellWasmOutput.Enumerate(tagValue).Select(PowerShellWasmCommandUtilities.ToInvariantString).ToArray() : [];
             await context.ExecutionContext.WriteStreamAsync(streamName, PowerShellWasmDiagnosticRecord.Information(data, tags), cancellationToken);
@@ -36,19 +46,37 @@ internal sealed class WriteStreamCommand(string streamName, params string[] para
         return;
     }
 
-    private string GetMessage(PowerShellWasmCommandContext context)
+    private string GetMessage(PowerShellWasmCommandContext context, string separator, Func<object?, string> format)
     {
         foreach (var name in parameterNames)
         {
             if (context.Parameters.TryGetValue(name, out var value))
             {
-                return PowerShellWasmCommandUtilities.ToInvariantString(value);
+                return format(value);
             }
         }
 
         var input = context.Arguments.Count > 0 ? context.Arguments : context.PipelineInput;
-        return string.Join(" ", input.Select(PowerShellWasmCommandUtilities.ToInvariantString));
+        return string.Join(separator, input.Select(format));
     }
+
+    // WriteHostCommand.ProcessObject recursively joins the members of each enumerable, including empty or null slots.
+    // Browser custom objects and diagnostic records have dictionary-backed storage but expose scalar host messages.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WriteConsoleCmdlet.cs#L50-L90
+    private static string FormatHostObject(object? value, string separator, HashSet<object> active)
+    {
+        value = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(value));
+        if (value is not IEnumerable items || value is string or PowerShellWasmCustomObject or PowerShellWasmDiagnosticRecord)
+            return HostObjectText(value);
+
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        if (!active.Add(items)) throw new InvalidOperationException("Write-Host cannot format a cyclic collection.");
+        try { return string.Join(separator, items.Cast<object?>().Select(item => FormatHostObject(item, separator, active))); }
+        finally { active.Remove(items); }
+    }
+
+    private static string HostObjectText(object? value) => value is PowerShellWasmCustomObject
+        ? PowerShellWasmAstExecutor.ToInvariantString(value) : value?.ToString() ?? string.Empty;
 
     private static string FormatProgress(PowerShellWasmCommandContext context, string fallback)
     {

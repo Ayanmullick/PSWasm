@@ -9,6 +9,22 @@ internal static class TypedCatchVerification
         // The final two cases are browser-runtime metadata trust guards, not native property-mutation claims.
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
         {
+            ("allowlisted method failure resumes and preserves the assigned value", """
+$v='old'; $v='ab'.sUbStRiNg(9)
+"$v/$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.GetType().Name)"
+""", [new("Error", "Exception calling \"Substring\" with \"1\" argument(s): \"startIndex cannot be larger than length of string. (Parameter 'startIndex')\""),
+      new("Output", "old/False/ArgumentOutOfRangeException/MethodInvocationException")]),
+            ("allowed CLR and method argument failures respect caller preference and native exception selection", """
+$ErrorActionPreference='SilentlyContinue'
+$map=@{x=1}; $map.Add('x',2); "$?/$($Error[0].FullyQualifiedErrorId)/$($map.x)"
+$list=[System.Collections.ArrayList]@(); $list.RemoveAt(1); "$?/$($Error[0].FullyQualifiedErrorId)"
+try { 'ab'.Substring() } catch [System.Management.Automation.MethodException] { $_.FullyQualifiedErrorId }
+try { 'ab'.Substring('bad') } catch [System.Management.Automation.PSInvalidCastException] { $_.FullyQualifiedErrorId }
+try { 'ab'.Substring(1,4) } catch [System.ArgumentOutOfRangeException] { $_.Exception.Message }
+'abc'.Substring('0x1')
+""", [new("Output", "False/ArgumentException/1"), new("Output", "False/ArgumentOutOfRangeException"),
+      new("Output", "MethodCountCouldNotFindBest"), new("Output", "MethodArgumentConversionInvalidCastArgument"),
+      new("Output", "Index and length must refer to a location within the string. (Parameter 'length')"), new("Output", "bc")]),
             ("catch_throw_text_1", """""
 try { throw 'typed-original' } catch [System.Exception] { 'matched' } catch { 'fallback' }
 """"", [new("Output", "matched")]),

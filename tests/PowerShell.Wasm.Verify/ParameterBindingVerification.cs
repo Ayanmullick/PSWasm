@@ -4,6 +4,112 @@ internal static class ParameterBindingVerification
 {
     public static async ValueTask VerifyAsync()
     {
+        await VerifyAsync("mandatory validation uses declared argument and element types after conversion", """
+function Read-Text { param([Parameter(Mandatory)][string]$V) "ok:$V" }
+function Read-Object { param([Parameter(Mandatory)]$V) "ok:$($V.Count)" }
+function Read-Array { param([Parameter(Mandatory)][object[]]$V) "ok:$($V.Count)" }
+function Read-Strings { param([Parameter(Mandatory)][string[]]$V) "ok:$($V.Count)" }
+function Read-List { param([Parameter(Mandatory)][System.Collections.Generic.List[string]]$V) "ok:$($V.Count)" }
+function Read-ArrayList { param([Parameter(Mandatory)][System.Collections.ArrayList]$V) "ok:$($V.Count)" }
+try { Read-Text -V '' } catch [System.Management.Automation.ParameterBindingException] { $_.FullyQualifiedErrorId; $_.Exception.Message }
+$h=@{V=$null}; try { Read-Text @h } catch { $_.FullyQualifiedErrorId }
+try { Read-Text -V @() } catch { $_.FullyQualifiedErrorId }
+try { Read-Object -V:$null } catch { $_.FullyQualifiedErrorId }
+Read-Object -V @(); Read-Object -V ''
+try { Read-Array -V @() } catch { $_.FullyQualifiedErrorId }
+try { Read-Array -V (,$null) } catch { $_.FullyQualifiedErrorId }
+Read-Array -V (,'')
+try { Read-Strings -V (,$null) } catch { $_.FullyQualifiedErrorId }
+try { Read-Strings (,$null) } catch { $_.FullyQualifiedErrorId }
+try { Read-List -V @() } catch { $_.FullyQualifiedErrorId }
+try { Read-List -V (,'') } catch { $_.FullyQualifiedErrorId }
+try { Read-ArrayList -V '' } catch { $_.FullyQualifiedErrorId }
+try { Read-ArrayList -V @{} } catch { $_.FullyQualifiedErrorId }
+""", ["ParameterArgumentValidationErrorEmptyStringNotAllowed,Read-Text", "Cannot bind argument to parameter 'V' because it is an empty string.",
+            "ParameterArgumentValidationErrorEmptyStringNotAllowed,Read-Text", "ParameterArgumentTransformationError,Read-Text",
+            "ParameterArgumentValidationErrorNullNotAllowed,Read-Object", "ok:0", "ok:1", "ParameterArgumentValidationErrorEmptyArrayNotAllowed,Read-Array",
+            "ParameterArgumentValidationErrorNullNotAllowed,Read-Array", "ok:1", "ParameterArgumentValidationErrorEmptyStringNotAllowed,Read-Strings",
+            "ParameterArgumentValidationErrorNullNotAllowed,Read-Strings", "ParameterArgumentValidationErrorEmptyCollectionNotAllowed,Read-List",
+            "ParameterArgumentValidationErrorEmptyStringNotAllowed,Read-List", "ParameterArgumentTransformationError,Read-ArrayList",
+            "ParameterArgumentValidationErrorEmptyCollectionNotAllowed,Read-ArrayList"]);
+
+        await VerifyAsync("mandatory allow attributes and noninteractive missing arguments", """
+function Read-Allowed {param([Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]]$V) "bound=$($PSBoundParameters.ContainsKey('V'))"}
+Read-Allowed -V:$null; Read-Allowed -V @(); Read-Allowed -V ''
+function Read-Switches {param([Parameter(Mandatory=$false)][string]$V,[Parameter(Mandatory)][switch]$Flag) "$V/$Flag"}
+Read-Switches -V '' -Flag:$false
+$script:called=0
+function Read-Required {param([Parameter(Mandatory)]$A=(++$script:called),[Parameter(Mandatory)]$B) 'body'}
+try {Read-Required} catch [System.Management.Automation.ParameterBindingException] { $_.FullyQualifiedErrorId; $_.Exception.Message }
+$script:called
+""", ["bound=True", "bound=True", "bound=True", "/False", "MissingMandatoryParameter,Read-Required",
+            "Cannot process command because of one or more missing mandatory parameters: A B.", "0"]);
+
+        await VerifyAsync("mandatory pipeline arguments validate each incoming record", """
+function Read-Required {param([Parameter(Mandatory,ValueFromPipelineByPropertyName)][string]$Value,
+    [Parameter(ValueFromPipelineByPropertyName)]$Other) begin {'begin'} process {"row=$Value"} end {'end'} }
+$rows=@([pscustomobject]@{Value=''},[pscustomobject]@{Value='yes'},[pscustomobject]@{Other='x'})
+function Read-All { [CmdletBinding()]param() $rows | Read-Required -EA SilentlyContinue -EV innerErrors; $innerErrors.Count }
+Read-All -EV errors
+$Error[1].FullyQualifiedErrorId; $Error[0].FullyQualifiedErrorId; $errors.Count
+@() | Read-Required
+""", ["begin", "row=yes", "end", "0", "ParameterArgumentValidationErrorEmptyStringNotAllowed,Read-Required", "InputObjectMissingMandatory,Read-Required", "2", "begin", "end"]);
+
+        await VerifyAsync("explicit positional slots are resolved after named binding, before enumeration", """
+function Read-Slot { [CmdletBinding()]param([Parameter(Position=0)]$First,[Parameter(Position=3)]$Left,
+    [Parameter(Position=3)]$Right,[Parameter(Position=3,ValueFromRemainingArguments)]$Tail) "$First/$Left/$Right/$Tail" }
+Read-Slot
+Read-Slot -First named
+try { Read-Slot one } catch [System.Management.Automation.ParameterBindingException] { $_.FullyQualifiedErrorId }
+try { Read-Slot -Unknown } catch { $_.Exception.Message }
+$map=@{Left='named'}; Read-Slot @map first second third
+function Read-Pair {param([Parameter(Position=0)]$All,[Parameter(Position=0,ParameterSetName='One')]$Specific) "$All/$Specific"}
+Read-Pair x
+function Read-Auto {param([Parameter(Position=-2147483648)]$A,$B) "$A/$B"}; Read-Auto one two
+function Get-Before { [CmdletBinding()]param() begin { 'upstream-ran' } }
+$ev='old'; $ov='old'
+try { Get-Before -ov ov | Read-Slot x -ev ev } catch { "$ov/$ev/$($_.FullyQualifiedErrorId)" }
+""", ["///", "named///", "AmbiguousPositionalParameterNoName,Read-Slot", "Cannot bind positional parameters because no names were given.",
+            "first/named/second/third", "x/x", "one/two", "old/old/AmbiguousPositionalParameterNoName,Read-Slot"]);
+
+        await VerifyAsync("script command binding errors use native records and the caller's statement disposition", """
+function Read-Quantity { [CmdletBinding()]param([Alias('q')][int]$Quantity,[ValidateSet('ok')]$Kind) 'body' }
+$bad=@{Quantity='oops'}
+try { Read-Quantity @bad } catch [System.Management.Automation.ParameterBindingException] { $_.FullyQualifiedErrorId; $_.Exception.Message }
+try { Read-Quantity oops } catch { $_.Exception.GetType().Name }
+try { Read-Quantity -Quantity oops -q 1 } catch { $_.FullyQualifiedErrorId }
+try { Read-Quantity -Kind bad } catch { $_.FullyQualifiedErrorId; $_.Exception.GetType().Name }
+try { Read-Quantity -Quantity } catch { $_.FullyQualifiedErrorId; $_.Exception.Message }
+$good=@{q=1}; try { Read-Quantity @good @good } catch { $_.FullyQualifiedErrorId }
+Read-Quantity @bad -q 2
+try { & { [CmdletBinding()]param([int]$Quantity) } -Quantity oops } catch { $_.FullyQualifiedErrorId }
+$v='old'; $ev='old'; $ErrorActionPreference='SilentlyContinue'
+$v=Read-Quantity -Quantity oops -EA Stop -EV ev
+"$v/$ev/$?/$($Error[0].FullyQualifiedErrorId)"
+""", ["ParameterArgumentTransformationError,Read-Quantity",
+            "Cannot process argument transformation on parameter 'Quantity'. Cannot convert value \"oops\" to type \"System.Int32\". Error: \"The input string 'oops' was not in a correct format.\"",
+            "ParameterBindingArgumentTransformationException", "ParameterArgumentTransformationError,Read-Quantity",
+            "ParameterArgumentValidationError,Read-Quantity", "ParameterBindingValidationException", "MissingArgument,Read-Quantity",
+            "Missing an argument for parameter 'Quantity'. Specify a parameter of type 'System.Int32' and try again.", "ParameterAlreadyBound,Read-Quantity",
+            "body", "ParameterArgumentTransformationError", "old/old/False/ParameterArgumentTransformationError,Read-Quantity"]);
+
+        await VerifyAsync("advanced command action-preference conversion and statement errors", """
+function Read-Pref { [CmdletBinding()]param()
+    "$ErrorActionPreference/$WarningPreference/$($PSBoundParameters['ErrorAction'].GetType().Name)/$([int]$WarningPreference)" }
+Read-Pref -ea sil -WarningA '1'
+$prefs=@{wa='Stop,Continue'; ea=2}; Read-Pref @prefs
+try { Read-Pref -EA bogus } catch [System.Management.Automation.ParameterBindingException] { $_.FullyQualifiedErrorId }
+try { Read-Pref -ProgressAction i } catch { $_.FullyQualifiedErrorId }
+$invalid=@{InformationAction=77}; try { Read-Pref @invalid } catch { $_.FullyQualifiedErrorId }
+try { Read-Pref -WarningAction Suspend } catch { $_.FullyQualifiedErrorId }
+try { Read-Pref -ea:$null } catch { $_.FullyQualifiedErrorId }
+$ev='old'; $ErrorActionPreference='SilentlyContinue'
+Read-Pref -ea Stop -wa invalid -ev ev
+"$?/$ev/$($Error[0].FullyQualifiedErrorId)"
+""", ["SilentlyContinue/Stop/ActionPreference/1", "Continue/Inquire/ActionPreference/3", "CannotConvertArgumentNoMessage,Read-Pref",
+            "CannotConvertArgumentNoMessage,Read-Pref", "CannotConvertArgumentNoMessage,Read-Pref", "ParameterBindingFailed,Read-Pref",
+            "ParameterBindingFailed,Read-Pref", "False/old/CannotConvertArgumentNoMessage,Read-Pref"]);
+
         await VerifyAsync("CmdletBinding positional policy with remaining, named and pipeline arguments", """
 function Read-Named { [CmdletBinding(PositionalBinding=$false)] param($Name, [Parameter(ValueFromRemainingArguments)][string[]]$Tail)
     "$Name/$($Tail -join ',')" }

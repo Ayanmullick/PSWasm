@@ -156,7 +156,8 @@ public sealed class PowerShellWasmParser
             .OfType<MetadataAttributeStatementAst>().FirstOrDefault(static attribute => attribute.Name.Equals("CmdletBinding", StringComparison.OrdinalIgnoreCase));
         if (contentStart < 0)
         {
-            return new ScriptAst([]) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true };
+            return new ScriptAst([]) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true,
+                DefaultParameterSetName = cmdletBinding?.DefaultParameterSetName };
         }
 
         if (contentStart > 0)
@@ -167,7 +168,8 @@ public sealed class PowerShellWasmParser
         var paramBlockIndex = statements.FindIndex(static statement => statement is ParamBlockStatementAst);
         if (paramBlockIndex < 0)
         {
-            return new ScriptAst(statements) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true };
+            return new ScriptAst(statements) { UsesCmdletBinding = cmdletBinding is not null, PositionalBinding = cmdletBinding?.PositionalBinding ?? true,
+                DefaultParameterSetName = cmdletBinding?.DefaultParameterSetName };
         }
 
         if (!allowParamBlock)
@@ -189,7 +191,7 @@ public sealed class PowerShellWasmParser
         return new ScriptAst(statements.Skip(1).ToArray(), paramBlock.Parameters)
         {
             UsesCmdletBinding = cmdletBinding is not null || paramBlock.Parameters.Any(static parameter => parameter.HasParameterAttribute),
-            PositionalBinding = cmdletBinding?.PositionalBinding ?? true
+            PositionalBinding = cmdletBinding?.PositionalBinding ?? true, DefaultParameterSetName = cmdletBinding?.DefaultParameterSetName
         };
     }
 
@@ -708,13 +710,20 @@ public sealed class PowerShellWasmParser
         if (name.Equals("CmdletBinding", StringComparison.OrdinalIgnoreCase))
         {
             bool? positionalBinding = null;
+            string? defaultSet = null;
             foreach (var parts in ReadAttributeArguments(tokens, 1, afterPosition - 1))
             {
+                if (parts[0].Text.Equals("DefaultParameterSetName", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (defaultSet is not null) throw new InvalidOperationException("Duplicate CmdletBinding argument 'DefaultParameterSetName'.");
+                    defaultSet = ReadParameterSetName(parts);
+                    continue;
+                }
                 if (!parts[0].Text.Equals("PositionalBinding", StringComparison.OrdinalIgnoreCase)) continue;
                 if (positionalBinding.HasValue) throw new InvalidOperationException("Duplicate CmdletBinding argument 'PositionalBinding'.");
                 positionalBinding = ReadAttributeBooleanArgument(parts);
             }
-            statement = statement with { PositionalBinding = positionalBinding ?? true };
+            statement = statement with { PositionalBinding = positionalBinding ?? true, DefaultParameterSetName = defaultSet };
         }
         return true;
     }
@@ -761,12 +770,6 @@ public sealed class PowerShellWasmParser
         }
 
         position++;
-        if (parameters.Any(static p => p.ValueFromPipeline || p.ValueFromPipelineByPropertyName || p.ValueFromRemainingArguments))
-        {
-            var namedSets = parameters.SelectMany(static p => p.NamedParameterSets).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            if (namedSets.Contains(null)) throw new InvalidOperationException("Parameter binding requires literal parameter set names.");
-            if (namedSets.Length > 1) throw new InvalidOperationException("Binding across multiple named parameter sets is not supported.");
-        }
         return parameters;
     }
 
@@ -823,7 +826,12 @@ public sealed class PowerShellWasmParser
         {
             AdditionalTypeNames = typeConstraints.Skip(1).ToArray(), HasParameterAttribute = hasParameterAttribute,
             ValueFromPipeline = options.ByValue, ValueFromPipelineByPropertyName = options.ByProperty,
-            RemainingArgumentsOption = options.RemainingArguments, Position = options.Position, NamedParameterSets = options.NamedSets
+            RemainingArgumentsOption = options.RemainingArguments, Position = options.Position, NamedParameterSets = options.NamedSets,
+            SetAttributes = options.Attributes,
+            MandatoryParameterSets = options.MandatorySets,
+            AllowsNull = annotations.Any(a => GetAttributeAnnotationName(a).Equals("AllowNull", StringComparison.OrdinalIgnoreCase)),
+            AllowsEmptyString = annotations.Any(a => GetAttributeAnnotationName(a).Equals("AllowEmptyString", StringComparison.OrdinalIgnoreCase)),
+            AllowsEmptyCollection = annotations.Any(a => GetAttributeAnnotationName(a).Equals("AllowEmptyCollection", StringComparison.OrdinalIgnoreCase))
         };
     }
 
@@ -835,6 +843,8 @@ public sealed class PowerShellWasmParser
         public bool? RemainingArguments;
         public int? Position;
         public List<string?> NamedSets { get; } = [];
+        public List<ParameterSetAttribute> Attributes { get; } = [];
+        public List<string?> MandatorySets { get; } = [];
     }
 
     private static IEnumerable<PowerShellWasmToken[]> ReadAttributeArguments(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end)
@@ -853,39 +863,49 @@ public sealed class PowerShellWasmParser
         }
     }
 
+    private static string ReadParameterSetName(PowerShellWasmToken[] parts)
+    {
+        if (parts.Length == 3 && parts[1].Kind == PowerShellWasmTokenKind.Equals && (parts[2].Kind == PowerShellWasmTokenKind.Identifier ||
+            parts[2].Kind is PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral && ParseStringToken(parts[2]).IsConstant))
+            return parts[2].Text;
+        throw new InvalidOperationException("Parameter binding requires literal parameter set names.");
+    }
+
     private static void ReadParameterOptions(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end, ParameterOptions options)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var mandatory = false;
+        string? attributeSet = null;
+        int? attributePosition = null;
+        bool byValue = false, byProperty = false, remaining = false;
         foreach (var parts in ReadAttributeArguments(tokens, start, end))
         {
             var option = parts[0].Text.ToLowerInvariant();
-            if (option is not ("valuefrompipeline" or "valuefrompipelinebypropertyname" or "valuefromremainingarguments" or "parametersetname" or "position")) continue;
+            if (option is not ("mandatory" or "valuefrompipeline" or "valuefrompipelinebypropertyname" or "valuefromremainingarguments" or "parametersetname" or "position")) continue;
             if (!seen.Add(option)) throw new InvalidOperationException($"Duplicate Parameter attribute argument '{parts[0].Text}'.");
             if (parts.Length > 1 && (parts.Length < 3 || parts[1].Kind != PowerShellWasmTokenKind.Equals))
                 throw new InvalidOperationException($"Expected an attribute argument value for '{parts[0].Text}'.");
 
             if (option == "parametersetname")
             {
-                if (parts.Length == 3 && parts[2].Kind is PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral &&
-                    ParseStringToken(parts[2]).IsConstant)
-                {
-                    var name = parts[2].Text;
-                    if (name.Length != 0 && !name.Equals("__AllParameterSets", StringComparison.OrdinalIgnoreCase)) options.NamedSets.Add(name);
-                }
-                else options.NamedSets.Add(null);
+                var name = ReadParameterSetName(parts);
+                if (name.Length != 0 && !name.Equals("__AllParameterSets", StringComparison.OrdinalIgnoreCase)) options.NamedSets.Add(attributeSet = name);
                 continue;
             }
             if (option == "position")
             {
                 if (int.TryParse(string.Concat(parts.Skip(2).Select(token => token.Text)), CultureInfo.InvariantCulture, out var index))
-                    options.Position = index;
+                    options.Position = attributePosition = index;
                 continue;
             }
             var enabled = ReadAttributeBooleanArgument(parts);
-            if (option == "valuefrompipeline") options.ByValue |= enabled;
-            else if (option == "valuefrompipelinebypropertyname") options.ByProperty |= enabled;
-            else options.RemainingArguments = options.RemainingArguments == true || enabled;
+            if (option == "mandatory") mandatory = enabled;
+            else if (option == "valuefrompipeline") options.ByValue |= byValue = enabled;
+            else if (option == "valuefrompipelinebypropertyname") options.ByProperty |= byProperty = enabled;
+            else { remaining = enabled; options.RemainingArguments = options.RemainingArguments == true || enabled; }
         }
+        if (mandatory) options.MandatorySets.Add(attributeSet);
+        options.Attributes.Add(new(attributeSet, attributePosition, byValue, byProperty, remaining));
     }
 
     private static bool ReadAttributeBooleanArgument(PowerShellWasmToken[] parts)

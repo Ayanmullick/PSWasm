@@ -30,6 +30,7 @@ var tests = new (string Name, Func<ValueTask> Run)[]
     ("public variable boundaries", PublicVariableBoundaryVerification.VerifyAsync),
     ("call operator binding and scope", CallOperatorVerification.VerifyAsync),
     ("parameter binding", ParameterBindingVerification.VerifyAsync),
+    ("static parameter set selection", ParameterSetVerification.VerifyAsync),
     ("splat forwarding and operand shapes", SplatForwardingVerification.VerifyAsync),
     ("parameter declaration grammar and type constraints", ParameterGrammarVerification.VerifyAsync),
     ("parenthesized expression grammar", ParenthesizedExpressionVerification.VerifyAsync),

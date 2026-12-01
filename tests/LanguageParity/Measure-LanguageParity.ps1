@@ -4,11 +4,13 @@
 .DESCRIPTION
     Run in a fresh pwsh -NoProfile process from the selected LTS release. Set ReferenceVersion to its exact version.
     RuntimeAssembly is the PowerShell.Wasm.dll built for that same checkout. Omitting it generates browser inputs only.
+    Supply Cases to compare your own named examples in the same format as Cases.ps1.
     The returned object contains the scripts and expectations, the reference and assembly identities, and any mismatches.
 #>
 param(
     [Parameter(Mandatory)] [version]$ReferenceVersion,
-    [string]$RuntimeAssembly
+    [string]$RuntimeAssembly,
+    [System.Collections.IDictionary]$Cases
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,29 +19,11 @@ if ($PSVersionTable.PSVersion.ToString() -ne $ReferenceVersion.ToString()) {
 }
 
 function Get-NativeRecords([string]$Script) {
-    $shell = [powershell]::Create()
-    try {
-        # Tag success before merging diagnostics. An ErrorRecord deliberately redirected to success stays on that stream.
-        $tagSuccess = 'Microsoft.PowerShell.Core\ForEach-Object { [pscustomobject]@{ Text = [string]$_ } }'
-        $null = $shell.AddScript("& { & {`n$Script`n} | $tagSuccess } *>&1")
-        $records = $shell.Invoke()
-        if ($shell.InvocationStateInfo.State -ne 'Completed') {
-            throw $shell.InvocationStateInfo.Reason
-        }
-        foreach ($record in $records) {
-            $stream = switch ($record) {
-                { $_ -is [System.Management.Automation.WarningRecord] } { 'Warning'; break }
-                { $_ -is [System.Management.Automation.ErrorRecord] } { 'Error'; break }
-                { $_ -is [System.Management.Automation.VerboseRecord] } { 'Verbose'; break }
-                { $_ -is [System.Management.Automation.DebugRecord] } { 'Debug'; break }
-                { $_ -is [System.Management.Automation.InformationRecord] } { 'Information'; break }
-                default { 'Output' }
-            }
-            $text = if ($stream -eq 'Output') { $record.Text } else { [string]$record }
-            [ordered]@{ stream = $stream; text = $text }
-        }
-    } finally {
-        $shell.Dispose()
+    if (-not ('PSWasm.LanguageParity.NativeRecordHost' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'NativeRecordHost.cs')
+    }
+    foreach ($record in [PSWasm.LanguageParity.NativeRecordHost]::Capture($Script)) {
+        [ordered]@{ stream = $record.Stream; text = $record.Text }
     }
 }
 
@@ -48,36 +32,38 @@ $initialize = '$script:LanguageParityMarker = "before"'
 $write = '$script:LanguageParityMarker = "after"'
 $observe = '$script:LanguageParityMarker'
 
-function Get-NativeParseErrorIds([string]$Script) {
-    $tokens,$parseErrors = $null,$null
-    $null = [System.Management.Automation.Language.Parser]::ParseInput($Script, [ref]$tokens, [ref]$parseErrors)
-    if (!$parseErrors.Count) { throw "The native parser accepted a malformed example: $Script" }
-
+function Get-NativeRejection([string]$Script, [bool]$DuringParse, [string]$ExpectedMarker) {
     $shell = [powershell]::Create()
     try {
         $null = $shell.AddScript($initialize).Invoke()
         $shell.Commands.Clear()
         try { $null = $shell.AddScript($Script).Invoke() }
-        catch { if ($shell.InvocationStateInfo.Reason -isnot [System.Management.Automation.ParseException]) { throw } }
-        if ($shell.InvocationStateInfo.Reason -isnot [System.Management.Automation.ParseException]) {
-            throw "Expected native parse rejection: $Script"
+        catch { if ($shell.InvocationStateInfo.State -ne 'Failed') { throw } }
+        $failure = $shell.InvocationStateInfo.Reason
+        if (!$failure -or ($failure -is [System.Management.Automation.ParseException]) -ne $DuringParse) {
+            throw "Native PowerShell did not reject the example at the expected phase: $Script"
         }
         $shell.Commands.Clear()
-        if ($shell.AddScript($observe).Invoke()[0] -cne 'before') { throw "Native parse failure ran a statement: $Script" }
+        if ($shell.AddScript($observe).Invoke()[0] -cne $ExpectedMarker) { throw "Unexpected native marker: $Script" }
+        if ($DuringParse) { return @{ parseErrorIds = @($failure.Errors.ErrorId) } }
+        return @{ termination = [ordered]@{ errorId = $failure.ErrorRecord.FullyQualifiedErrorId; message = $failure.Message; expectedMarker = $ExpectedMarker } }
     } finally {
         $shell.Dispose()
     }
-    $parseErrors.ErrorId
 }
 
-function Test-ManagedParseRejection($Runtime, [string]$Script) {
+function Test-ManagedRejection($Runtime, [string]$Script, [bool]$DuringParse, [string]$ExpectedMarker, $Rejection) {
     $null = $Runtime.ExecuteAsync($initialize).AsTask().GetAwaiter().GetResult()
     $parseRejected,$executionRejected = $false,$false
     try { $null = $Runtime.Parse($Script) } catch { $parseRejected = $true }
-    try { $null = $Runtime.ExecuteAsync($Script).AsTask().GetAwaiter().GetResult() } catch { $executionRejected = $true }
+    try { $null = $Runtime.ExecuteAsync($Script).AsTask().GetAwaiter().GetResult() } catch {
+        $executionRejected = $true
+        $message = $_.Exception.InnerException.Message
+    }
     $marker = @($Runtime.ExecuteAsync($observe).AsTask().GetAwaiter().GetResult().Records)
-    return $parseRejected -and $executionRejected -and $marker.Count -eq 1 -and
-        $marker[0].Stream -ceq 'Output' -and $marker[0].Text -ceq 'before'
+    return $parseRejected -eq $DuringParse -and $executionRejected -and ($DuringParse -or $message -ceq $Rejection.termination.message) -and
+        $marker.Count -eq 1 -and
+        $marker[0].Stream -ceq 'Output' -and $marker[0].Text -ceq $ExpectedMarker
 }
 
 $assemblyHash = $null
@@ -87,19 +73,27 @@ if ($RuntimeAssembly) {
     $assemblyHash = (Get-FileHash -LiteralPath $assemblyPath).Hash
 }
 
-$examples = & (Join-Path $PSScriptRoot 'Cases.ps1')
+if ($null -eq $Cases) { $Cases = & (Join-Path $PSScriptRoot 'Cases.ps1') }
+if (!$Cases.Count) { throw 'At least one native comparison case is required.' }
 $mismatches = [System.Collections.Generic.List[object]]::new()
-$cases = foreach ($entry in $examples.GetEnumerator()) {
-    $script = $entry.Value.ToString().Trim()
-    if ($entry.Value -is [string]) {
-        $script = "$write`n$script"
-        $ids = @(Get-NativeParseErrorIds $script)
-        if ($RuntimeAssembly -and !(Test-ManagedParseRejection ([PSWasm.PowerShellWasmRuntime]::new()) $script)) {
-            $mismatches.Add([ordered]@{ name = $entry.Key; error = 'Expected parse rejection before the marker assignment.' })
+$results = foreach ($entry in $Cases.GetEnumerator()) {
+    $duringParse = $entry.Value -is [string]
+    if ($duringParse -or $entry.Value -is [hashtable]) {
+        $expectedMarker = if ($duringParse) { 'before' } else { 'entered' }
+        $script = if ($duringParse) { "$write`n$($entry.Value)" } else {
+            '$script:LanguageParityMarker = "entered"' + "`n$($entry.Value.terminates)`n$write"
         }
-        [ordered]@{ name = $entry.Key; script = $script; parseErrorIds = $ids }
+        $rejection = Get-NativeRejection $script $duringParse $expectedMarker
+        if ($RuntimeAssembly -and !(Test-ManagedRejection ([PSWasm.PowerShellWasmRuntime]::new()) $script $duringParse $expectedMarker $rejection)) {
+            $mismatches.Add([ordered]@{ name = $entry.Key; error = "Expected native rejection with marker '$expectedMarker'."; expected = $rejection })
+        }
+        $case = [ordered]@{ name = $entry.Key; script = $script }
+        if ($duringParse) { $case.parseErrorIds = $rejection.parseErrorIds }
+        else { $case.termination = $rejection.termination }
+        $case
         continue
     }
+    $script = $entry.Value.ToString().Trim()
     $expected = @(Get-NativeRecords $script)
     if ($RuntimeAssembly) {
         $runtime = [PSWasm.PowerShellWasmRuntime]::new()
@@ -121,6 +115,6 @@ $cases = foreach ($entry in $examples.GetEnumerator()) {
 [pscustomobject]@{
     nativeVersion = $PSVersionTable.PSVersion.ToString()
     parseMarker = [ordered]@{ initialize = $initialize; observe = $observe; expected = 'before' }
-    cases = @($cases)
+    cases = @($results)
     managed = if ($RuntimeAssembly) { [ordered]@{ assemblySha256 = $assemblyHash; failures = $mismatches.ToArray() } }
 }

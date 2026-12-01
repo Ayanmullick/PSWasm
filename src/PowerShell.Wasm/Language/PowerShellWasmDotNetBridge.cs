@@ -752,7 +752,8 @@ internal static class PowerShellWasmDotNetBridge
         return false;
     }
 
-    internal static bool TryInvoke(object? target, IReadOnlyList<object?> arguments, out object? value)
+    internal static bool TryInvoke(object? target, IReadOnlyList<object?> arguments, out object? value,
+        PowerShellWasmExecutionContext? scriptContext = null)
     {
         value = null;
         if (target is not PowerShellWasmDotNetMethod method)
@@ -760,9 +761,16 @@ internal static class PowerShellWasmDotNetBridge
             return false;
         }
 
-        try { value = Invoke(method, arguments); }
+        try { value = Invoke(method, arguments, scriptContext); }
+        catch (InvalidOperationException error) when (method.DeclaringType == EnumeratorType && scriptContext is not null &&
+            PowerShellWasmExceptionTypes.DisplayType(error) == PowerShellWasmExceptionTypes.MethodInvocation && error.InnerException is not null)
+        {
+            // The enumerator bridge distinguishes a CLR InvalidOperationException from synthetic runtime guards.
+            throw InstanceMethodError(scriptContext, method.Name, arguments.Count, error.InnerException);
+        }
         catch (Exception error) when (error is ArgumentException or ArithmeticException or FormatException or InvalidCastException)
         {
+            if (scriptContext is not null && !method.IsStatic) throw InstanceMethodError(scriptContext, method.Name, arguments.Count, error);
             // PowerShell's method wrapper participates in catch selection alongside the direct BCL inner exception.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L2151-L2200
             throw PowerShellWasmExceptionTypes.MethodFailure(error);
@@ -770,7 +778,15 @@ internal static class PowerShellWasmDotNetBridge
         return true;
     }
 
-    private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments)
+    // DotNetAdapter.MethodInvoke wraps the exception thrown by an actual member. The ErrorRecord uses the
+    // inner CLR type's short name. Unsupported members and explicitly restricted overloads bypass this path.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/CoreAdapter.cs#L4225-L4281
+    private static InvalidOperationException InstanceMethodError(PowerShellWasmExecutionContext context, string name, int count, Exception inner) =>
+        context.CreateStatementError(PowerShellWasmExceptionTypes.MethodInvocation,
+            $"Exception calling \"{name}\" with \"{count}\" argument(s): \"{inner.Message}\"",
+            inner.GetType().Name, inner, inner.GetType().FullName);
+
+    private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, PowerShellWasmExecutionContext? scriptContext)
     {
         if (method.DeclaringType == SwitchParameterType)
         {
@@ -905,7 +921,7 @@ internal static class PowerShellWasmDotNetBridge
                 "toupperinvariant" => InvokeStringNoArgument(method, arguments, text.ToUpperInvariant),
                 "tostring" => InvokeStringNoArgument(method, arguments, () => text),
                 "trim" => InvokeStringNoArgument(method, arguments, text.Trim),
-                "substring" => InvokeSubstring(method, arguments, text),
+                "substring" => InvokeSubstring(method, arguments, text, scriptContext),
                 _ => throw new InvalidOperationException($"Method '{method.Name}' is not available in this browser-safe runtime.")
             };
         }
@@ -1018,6 +1034,7 @@ internal static class PowerShellWasmDotNetBridge
         TimeSpan => TimeSpanType,
         TimeZoneInfo => TimeZoneInfoType,
         PowerShellWasmWhereMode => WhereModeType,
+        PowerShellWasmActionPreference => PowerShellWasmCommonParameters.ActionPreferenceType,
         PowerShellWasmAstExecutor.RangeValues.RangeEnumerator range => range.ToString(),
         IEnumerator or ICollection => value.GetType().FullName,
         _ => null
@@ -2022,20 +2039,48 @@ internal static class PowerShellWasmDotNetBridge
         return invoke();
     }
 
-    private static string InvokeSubstring(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, string text)
+    private static string InvokeSubstring(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, string text,
+        PowerShellWasmExecutionContext? context)
     {
-        if (arguments.Count == 1)
+        if (arguments.Count is not (1 or 2) || arguments.Any(argument => argument is IList))
         {
-            return text.Substring(ToInt32(arguments[0]));
+            if (context is null) throw new InvalidOperationException($"Method '{method.Name}' expects one or two integer arguments.");
+            throw context.CreateStatementError("System.Management.Automation.MethodException",
+                $"Cannot find an overload for \"Substring\" and the argument count: \"{arguments.Count}\".", "MethodCountCouldNotFindBest");
+        }
+        var start = ReadIndex(0, "startIndex");
+        var length = arguments.Count == 2 ? ReadIndex(1, "length") : 0;
+        try { return arguments.Count == 1 ? text.Substring(start) : text.Substring(start, length); }
+        catch (ArgumentOutOfRangeException range) when (context is not null)
+        {
+            // Browser builds trim CLR exception resource strings. Preserve the same diagnostic for both overloads.
+            var param = range.ParamName ?? (start < 0 || start > text.Length ? "startIndex" : "length");
+            var number = param == "startIndex" ? start : length;
+            var reason = number < 0 ? $"{param} ('{number}') must be a non-negative value. (Parameter '{param}'){Environment.NewLine}Actual value was {number}."
+                : param == "startIndex" ? "startIndex cannot be larger than length of string. (Parameter 'startIndex')"
+                : "Index and length must refer to a location within the string. (Parameter 'length')";
+            throw InstanceMethodError(context, "Substring", arguments.Count, new ArgumentOutOfRangeException(null, reason));
         }
 
-        if (arguments.Count == 2)
+        int ReadIndex(int index, string parameter)
         {
-            return text.Substring(ToInt32(arguments[0]), ToInt32(arguments[1]));
+            var argument = arguments[index];
+            try { return (int)PowerShellWasmAstExecutor.ConvertConstrainedValue("int", argument, " ")!; }
+            catch (Exception error) when (context is not null && error is InvalidOperationException or ArgumentException or FormatException or OverflowException or InvalidCastException)
+            {
+                var input = ToInvariantString(argument);
+                var reason = error.GetBaseException() switch
+                {
+                    FormatException => $"The input string '{input}' was not in a correct format.",
+                    OverflowException => "Value was either too large or too small for an Int32.",
+                    var cause => cause.Message
+                };
+                var conversion = $"Cannot convert value \"{input}\" to type \"System.Int32\". Error: \"{reason}\"";
+                throw context.CreateStatementError("System.Management.Automation.MethodException",
+                    $"Cannot convert argument \"{parameter}\", with value: \"{input}\", for \"Substring\" to type \"System.Int32\": \"{conversion}\"",
+                    "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(conversion), PowerShellWasmExceptionTypes.InvalidCast);
+            }
         }
-
-        throw new InvalidOperationException(
-            $"Method '{method.Name}' expects 1 or 2 argument(s), but received {arguments.Count}.");
     }
 
     private static void RequireArgumentCount(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, int count)

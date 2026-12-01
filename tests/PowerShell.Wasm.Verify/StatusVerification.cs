@@ -175,6 +175,154 @@ Write-Error 'history-error'
 $value=42
 "after=$?|value=$value|errors=$($Error.Count-$before)"
 """, [new("Error", "history-error"), new("Output", "after=True|value=42|errors=1")], null),
+            ("arithmetic errors write one Error record and retain the assignment target", """
+$n=9; 'before'; $n=1/0; "after=$?/$n/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "before"), new("Error", "Attempted to divide by zero."), new("Output", "after=False/9/1/RuntimeException")], null),
+            ("Ignore records remainder errors without writing them", """
+$ErrorActionPreference='Ignore'; $n=9; $n %= 0; "$?/$n/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "False/9/1/RuntimeException")], null),
+            ("silent arithmetic errors unwind finally before resuming the next statement", """
+$ErrorActionPreference='SilentlyContinue'
+try { [decimal]1 % 0; 'unexpected' } finally {"finally=$?"}
+"after=$?/$($Error.Count)"
+""", [new("Output", "finally=False"), new("Output", "after=False/1")], null),
+            ("stopping arithmetic errors retain their inner type and message", """
+$ErrorActionPreference='Stop'
+try { 1/0; 'unexpected' } catch [DivideByZeroException] {"caught=$?/$($_.Exception.Message)/$($_.FullyQualifiedErrorId)"}
+finally {"finally=$?"}
+"$($Error.Count)"
+""", [new("Output", "caught=False/Attempted to divide by zero./RuntimeException"), new("Output", "finally=True"), new("Output", "1")], null),
+            ("a stopping arithmetic error escapes the host invocation", """
+$ErrorActionPreference='Stop'; 1/0; 'unexpected'
+""", [], "Attempted to divide by zero"),
+            ("arithmetic errors fail their pipeline chain and resume inside a function", """
+$ErrorActionPreference='Ignore'
+1/0 || 'fallback'
+function F {1/0; "function=$?"}; F; "caller=$?/$($Error.Count)"
+""", [new("Output", "fallback"), new("Output", "function=False"), new("Output", "caller=True/2")], null),
+            ("BigInteger overload and decimal overflow report their native wrapper errors", """
+$ErrorActionPreference='SilentlyContinue'
+1n % 0n; "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+79228162514264337593543950335d + 1; "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+79228162514264337593543950335d * 2n; "$?/$($Error[0].FullyQualifiedErrorId)"
+1d + 1e300; "$?/$($Error[0].FullyQualifiedErrorId)"
+(-9223372036854775808l * 18446744073709551615ul) -is [double]
+""", [new("Output", "False/DotNetMethodException/Exception calling \"op_Modulus\" with \"2\" argument(s): \"Attempted to divide by zero.\""),
+      new("Output", "False/RuntimeException/Value was either too large or too small for a Decimal."),
+      new("Output", "False/DotNetMethodException"), new("Output", "False/System.OverflowException"), new("Output", "True")], null),
+            ("invalid arithmetic text reports the operand conversion", """
+$ErrorActionPreference='Ignore'
+2 + 'bad'; "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+1n / 'bad'; "$?/$($Error[0].FullyQualifiedErrorId)"
+'bad' - [double]1; "$?/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "False/InvalidCastFromStringToInteger/Cannot convert value \"bad\" to type \"System.Int32\". Error: \"The input string 'bad' was not in a correct format.\""),
+      new("Output", "False/MethodArgumentConversionInvalidCastArgument"), new("Output", "False/InvalidCastFromStringToDoubleOrSingle")], null),
+            ("primitive casts retain their error IDs and preserve successful null conversions", """
+$ErrorActionPreference='SilentlyContinue'; $n=9
+$n=[int]'bad'; "cast=$?/$n/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+[char]'ab'; "char=$?/$($Error[0].FullyQualifiedErrorId)"
+[decimal]'bad'; "decimal=$?/$($Error[0].FullyQualifiedErrorId)"
+[datetime]$null; "date=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+[timespan]$null; "span=$?/$($Error[0].FullyQualifiedErrorId)"
+"nulls=$([int]$null)/$([bool]$null)/$([string]$null)"
+""", [new("Output", "cast=False/9/InvalidCastFromStringToInteger/Cannot convert value \"bad\" to type \"System.Int32\". Error: \"The input string 'bad' was not in a correct format.\""),
+      new("Output", "char=False/InvalidCastParseTargetInvocation"), new("Output", "decimal=False/InvalidCastFromStringToDecimal"),
+      new("Output", "date=False/nullToObjectInvalidCast/Cannot convert null to type \"System.DateTime\"."),
+      new("Output", "span=False/nullToObjectInvalidCast"), new("Output", "nulls=0/False/")], null),
+            ("date parse errors retain the unrecognized word offset", """
+$ErrorActionPreference='Ignore'
+[datetime]'12/foo/2020'; "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+""", [new("Output", "False/InvalidCastParseTargetInvocationWithFormatProvider/Cannot convert value \"12/foo/2020\" to type \"System.DateTime\". Error: \"The string '12/foo/2020' was not recognized as a valid DateTime. There is an unknown word starting at index '3'.\"")], null),
+            ("nonfinite BigInteger casts and overloads report the failing conversion", """
+$ErrorActionPreference='Ignore'
+[bigint]([double]0/0); "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+[bigint]([double]1/0); "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+1n + ([double]-1/0); "$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+""", [new("Output", "False/InvalidCastConstructorException/Cannot convert value \"NaN\" to type \"System.Numerics.BigInteger\". Error: \"The value is not a number.\""),
+      new("Output", "False/InvalidCastConstructorException/Cannot convert value \"∞\" to type \"System.Numerics.BigInteger\". Error: \"BigInteger cannot represent infinity.\""),
+      new("Output", "False/MethodArgumentConversionInvalidCastArgument/Cannot convert argument \"1\", with value: \"-∞\", for \"op_Addition\" to type \"System.Numerics.BigInteger\": \"Cannot convert value \"-∞\" to type \"System.Numerics.BigInteger\". Error: \"BigInteger cannot represent infinity.\"\"")], null),
+            ("primitive array element failures preserve the native scalar or collection error", """
+$ErrorActionPreference='Ignore'
+[int[]]'bad'; "scalar=$?/$($Error[0].FullyQualifiedErrorId)"
+[int[]]@(1,'bad'); "elements=$?/$($Error[0].FullyQualifiedErrorId)"
+[int]@(1); "target=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+try { [byte]256 } catch [System.InvalidCastException] {"caught=$?/$($_.FullyQualifiedErrorId)"}
+""", [new("Output", "scalar=False/InvalidCastExceptionScalarToArray"), new("Output", "elements=False/InvalidCastFromStringToInteger"),
+      new("Output", "target=False/ConvertToFinalInvalidCastException/Cannot convert the \"System.Object[]\" value of type \"System.Object[]\" to type \"System.Int32\"."),
+      new("Output", "caught=False/InvalidCastIConvertible")], null),
+            ("string and array repetition errors resume following statements", """
+$ErrorActionPreference='Ignore'
+'x' * -1; "string=$?/$($Error[0].FullyQualifiedErrorId)"
+@(1) * -1; "array=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+'x' * 'bad'; "count=$?/$($Error[0].FullyQualifiedErrorId)"
+$true * 2; "type=$?/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "string=False/System.ArgumentOutOfRangeException"),
+      new("Output", "array=False/InvalidCastIConvertible/Cannot convert value \"-1\" to type \"System.UInt32\". Error: \"Value was either too large or too small for a UInt32.\""),
+      new("Output", "count=False/InvalidCastFromStringToInteger"), new("Output", "type=False/NotADefinedOperationForType")], null),
+            ("dictionary arithmetic errors preserve the original entries", """
+$ErrorActionPreference='Ignore'; $h=@{x=1}
+$h += $null; "kind=$?/$($Error[0].FullyQualifiedErrorId)/$($h.Count)"
+$h += @{X=2}; "duplicate=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)/$($h.x)"
+""", [new("Output", "kind=False/AddHashTableToNonHashTable/1"),
+      new("Output", "duplicate=False/System.ArgumentException/Item has already been added. Key in dictionary: 'x'  Key being added: 'X'/1")], null),
+            ("numeric ordering reports the right operand and equality discards failed conversions", """
+$ErrorActionPreference='SilentlyContinue'
+10 -lt 'ten'; "order=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+10 -eq 'ten'; "equal=$?/$($Error.Count)"
+try { (1,2) -cge 'ten' } catch [System.InvalidCastException] {"caught=$($_.FullyQualifiedErrorId)"}
+try { 1 -lt @(1,2) } catch {$_.Exception.Message}
+""", [new("Output", "order=False/1/InvalidCastFromStringToInteger/Cannot convert value \"ten\" to type \"System.Int32\". Error: \"The input string 'ten' was not in a correct format.\""),
+      new("Output", "False"), new("Output", "equal=True/1"), new("Output", "caught=InvalidCastFromStringToInteger"),
+      new("Output", "Could not compare \"1\" to \"1 2\". Error: \"Cannot convert the \"System.Object[]\" value of type \"System.Object[]\" to type \"System.Int32\".\"")], null),
+            ("malformed regex match and split emit a CLR diagnostic and resume", """
+'row' -match '['; "match=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)"
+$ErrorActionPreference='SilentlyContinue'
+@() -cnotmatch '['; "empty=$?/$($Error.Count)/$($Error[0].Exception.GetType().FullName)"
+try { 'row' -split '(' } catch [System.Management.Automation.RuntimeException] {"split=$($_.Exception.GetType().FullName)/$($_.Exception.Message)"}
+""", [new("Error", "Invalid pattern '[' at offset 1. Unterminated [] set."),
+      new("Output", "match=False/1/System.Text.RegularExpressions.RegexParseException"),
+      new("Output", "empty=False/2/System.Text.RegularExpressions.RegexParseException"),
+      new("Output", "split=System.Text.RegularExpressions.RegexParseException/Invalid pattern '(' at offset 1. Not enough )'s.")], null),
+            ("regex replacement wraps its pattern failure and exposes its typed cause", """
+$ErrorActionPreference='Ignore'
+'row' -replace '['; "replace=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+try { 'row' -creplace '[' } catch [System.Text.RegularExpressions.RegexParseException] {"inner=$($_.Exception.Message)"}
+'row' -replace 'a','b','c'; "arity=$?/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "replace=False/InvalidRegularExpression/The regular expression pattern [ is not valid."),
+      new("Output", "inner=Invalid pattern '[' at offset 1. Unterminated [] set."), new("Output", "arity=False/BadReplaceArgument")], null),
+            ("invalid split arguments report native count and option errors", """
+$ErrorActionPreference='Ignore'
+'row' -split 'x','bad'; "count=$?/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+'row' -split @(); "delimiter=$?/$($Error[0].FullyQualifiedErrorId)"
+try { 'row' -split 'x',2,'SimpleMatch,Multiline' } catch [System.Management.Automation.ParseException] {"flags=$($_.FullyQualifiedErrorId)"}
+'row' -split { $true },2,'RegexMatch'; "predicate=$?/$($Error[0].FullyQualifiedErrorId)"
+""", [new("Output", "count=False/RuntimeException/Cannot convert value \"bad\" to type \"System.Int32\". Error: \"The input string 'bad' was not in a correct format.\""),
+      new("Output", "delimiter=False/BadOperatorArgument"), new("Output", "flags=InvalidSplitOptionCombination"),
+      new("Output", "predicate=False/InvalidSplitOptionWithPredicate")], null),
+            ("wildcard errors resume, preserve their type, and defer validation on empty input", """
+'row' -like '['; "after=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)"
+$ErrorActionPreference='SilentlyContinue'; @() -cnotlike '['; "empty=$?/$($Error.Count)"
+'row' -notlike '['; "silent=$?/$($Error.Count)"
+try { (1,2) -cnotlike '[z-a]' } catch [System.Management.Automation.WildcardPatternException] {"typed=$?/$($_.Exception.GetType().FullName)/$($_.FullyQualifiedErrorId)"}
+""", [new("Error", "The specified wildcard character pattern is not valid: ["), new("Output", "after=False/1/RuntimeException"),
+      new("Output", "empty=True/1"), new("Output", "silent=False/2"),
+      new("Output", "typed=False/System.Management.Automation.WildcardPatternException/RuntimeException")], null),
+            ("format errors preserve the composite format target, offset, and native wrapper", """
+'{1}' -f 'x'; "after=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)/$($Error[0].TargetObject)"
+$ErrorActionPreference='SilentlyContinue'; '{z}' -f 'x'; "$?/$($Error[0].Exception.Message)"
+try { '{0:d}' -f [double]2.5 } catch [System.FormatException] {'wrong'} catch [System.Management.Automation.RuntimeException] {"typed=$($_.FullyQualifiedErrorId)/$($_.Exception.Message)"}
+'empty=<{0}>' -f $null; '{0}' -f ([byte[]](65,66)); '{1}' -f ([string[]]('a','b'))
+""", [new("Error", "Error formatting a string: Index (zero based) must be greater than or equal to zero and less than the size of the argument list.."),
+      new("Output", "after=False/1/FormatError/{1}"),
+      new("Output", "False/Error formatting a string: Input string was not in a correct format. Failure to parse near offset 1. Expected an ASCII digit.."),
+      new("Output", "typed=FormatError/Error formatting a string: Format specifier was invalid.."),
+      new("Output", "empty=<>"), new("Output", "System.Byte[]"), new("Output", "b")], null),
+            ("a wildcard error stops the invocation under Stop", """
+$ErrorActionPreference='Stop'; 'row' -like '['; 'unexpected'
+""", [], "specified wildcard character pattern is not valid"),
+            ("a format error stops the invocation under Stop", """
+$ErrorActionPreference='Stop'; '{1}' -f 'x'; 'unexpected'
+""", [], "Error formatting a string"),
             ("uncaught terminating errors remain terminating", """
 throw 'uncaught-status-error'
 """, [], "uncaught-status-error"),

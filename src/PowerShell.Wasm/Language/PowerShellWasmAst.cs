@@ -20,6 +20,7 @@ public sealed record ScriptAst(IReadOnlyList<StatementAst> Statements, IReadOnly
     public bool HasNamedBlocks => BeginBlock is not null || ProcessBlock is not null || EndBlock is not null;
     public bool UsesCmdletBinding { get; init; }
     public bool PositionalBinding { get; init; } = true;
+    public string? DefaultParameterSetName { get; init; }
 }
 
 public abstract record StatementAst : PowerShellWasmAst;
@@ -139,13 +140,23 @@ public sealed record ParameterDeclarationAst(
     internal int? Position { get; init; }
     internal bool HasParameterAttribute { get; init; }
     internal IReadOnlyList<string?> NamedParameterSets { get; init; } = [];
+    internal IReadOnlyList<ParameterSetAttribute> SetAttributes { get; init; } = [];
+    internal IReadOnlyList<string?> MandatoryParameterSets { get; init; } = [];
+    internal bool AllowsNull { get; init; }
+    internal bool AllowsEmptyString { get; init; }
+    internal bool AllowsEmptyCollection { get; init; }
+    internal bool IsMandatoryInSet(string? name) =>
+        MandatoryParameterSets.Any(set => set is null || string.Equals(set, name, StringComparison.OrdinalIgnoreCase));
     internal IEnumerable<string> GetTypeNames() => TypeName is null ? AdditionalTypeNames : AdditionalTypeNames.Prepend(TypeName);
 }
 
 public sealed record MetadataAttributeStatementAst(string Name) : StatementAst
 {
     public bool PositionalBinding { get; init; } = true;
+    public string? DefaultParameterSetName { get; init; }
 }
+
+internal sealed record ParameterSetAttribute(string? Set, int? Position, bool ByValue, bool ByProperty, bool Remaining);
 
 public sealed record ReturnStatementAst(ExpressionAst? Expression) : StatementAst;
 

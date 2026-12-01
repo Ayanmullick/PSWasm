@@ -14,8 +14,10 @@ internal sealed class PowerShellWasmDiagnosticRecord(string typeName, string mes
     internal static PowerShellWasmDiagnosticRecord MessageRecord(string stream, string message) =>
         new(stream + "Record", message) { ["Message"] = message };
 
+    // Native InformationRecord.ToString falls back to the record's type name when MessageData is null.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/InformationRecord.cs#L170-L179
     internal static PowerShellWasmDiagnosticRecord Information(object? data, string[] tags, string source = "Write-Information") =>
-        new("InformationRecord", PowerShellWasmAstExecutor.ToInvariantString(data))
+        new("InformationRecord", data is null ? "System.Management.Automation.InformationRecord" : PowerShellWasmAstExecutor.ToInvariantString(data))
         {
             ["MessageData"] = data, ["Tags"] = tags, ["Source"] = source
         };

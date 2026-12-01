@@ -30,7 +30,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
     {
         try
         {
-            if (script.HasNamedBlocks)
+            if (script.HasNamedBlocks || script.UsesCmdletBinding)
             {
                 var function = new PowerShellWasmScriptFunction(".", script.Parameters, script with { Parameters = [] });
                 var processor = CreateFunctionProcessor(function, new Dictionary<string, object?>(), [], hasInput: false, dotSource: true);
@@ -384,7 +384,9 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             if (matchMode == SwitchMatchMode.Regex)
             {
-                return RegexMatch(input, patternItem, caseSensitive);
+                var regex = patternItem as Regex ?? CompileOperatorRegex(ToInvariantString(patternItem), RegexOptionsFor(caseSensitive),
+                    wrapParseError: true);
+                return RegexMatch(input, regex);
             }
 
             return matchMode == SwitchMatchMode.Wildcard
@@ -740,11 +742,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 else throw new InvalidOperationException("Unsupported pipeline element.");
                 preparedStages.Add(prepared);
             }
-            // Common captures are initialized only after all argument expressions have observed the caller's variables.
             foreach (var prepared in preparedStages)
                 stages.Add(new PipelineStage(executionContext, caller, prepared, stages.Count > 0));
             for (var index = 0; index < stages.Count - 1; index++) stages[index].Next = stages[index + 1];
             foreach (var stage in stages) await stage.PrepareAsync(cancellationToken);
+            foreach (var stage in stages) stage.InitializeCaptures();
             // Begin is lazy: an upstream Begin record starts its consumer before control returns to the producer.
             // Native Select-Object stops upstream stages, then completes only the stages after the requester.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/pipeline.cs#L606-L658
@@ -790,6 +792,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             var prepared = await PrepareCommandAsync(commandAst, cancellationToken, pipelineInput.Count == 0);
             using var stage = new PipelineStage(executionContext, caller, prepared, pipelineInput.Count > 0);
             await stage.PrepareAsync(cancellationToken);
+            stage.InitializeCaptures();
             await stage.BeginAsync(cancellationToken);
             foreach (var record in pipelineInput) await stage.ProcessAsync(record, cancellationToken);
             await stage.CompleteAsync(cancellationToken);
@@ -850,9 +853,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
             if (scriptBlock is null)
             {
                 commandName = ToExpandableString(target);
-                if (string.IsNullOrWhiteSpace(commandName))
+                if (string.IsNullOrEmpty(commandName))
                 {
-                    throw new InvalidOperationException("The call operator target cannot be null or empty.");
+                    throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                        $"The expression after '{commandAst.Name}' in a pipeline element produced an object that was not valid. " +
+                        "It must result in a command name, a script block, or a CommandInfo object.", "BadExpression");
                 }
             }
         }
@@ -865,6 +870,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (isOutNull && soleCommand) evaluatedEntries.Clear();
         string BuiltInParameterName(string name) => isOutNull ? OutNullCommand.ResolveParameter(executionContext, name) : name;
         var declarations = scriptBlock?.Parameters ?? function?.Parameters;
+        var advanced = scriptBlock?.UsesCmdletBinding ?? function?.Body.UsesCmdletBinding ?? false;
+        var bindingCommand = scriptBlock is null ? function?.Name ?? commandName : null;
+        ParameterDeclarationAst? Lookup(string name) => ResolveParameter(declarations, name, advanced, bindingCommand);
+        var explicitBindings = declarations is null ? null : new List<KeyValuePair<string, object?>>();
+        var splatBindings = declarations is null ? null : new List<KeyValuePair<string, object?>>();
         if (evaluatedEntries.Any(entry => entry.IsSplat))
             evaluatedEntries = ExpandSplatArguments(evaluatedEntries);
 
@@ -873,10 +883,10 @@ internal sealed partial class PowerShellWasmAstExecutor(
         foreach (var entry in evaluatedEntries)
         {
             if (entry.Name is null) continue;
-            var declared = ResolveParameter(declarations, entry.Name);
+            var declared = Lookup(entry.Name);
             var name = declared?.Name ?? BuiltInParameterName(entry.Name);
             if (declarations is not null && declared is null && !IsCommonParameter(name)) continue;
-            if (!explicitNames.Add(name))
+            if (!explicitNames.Add(name) && declarations is null)
             {
                 if (isOutNull) throw OutNullCommand.BindingError(executionContext, "ParameterAlreadyBound",
                     $"Cannot bind parameter because parameter '{name}' is specified more than once.");
@@ -895,9 +905,12 @@ internal sealed partial class PowerShellWasmAstExecutor(
                     // The expansion pass leaves only dictionary splats for named binding.
                     foreach (var item in GetSplatParameters(value!))
                     {
-                        if (string.IsNullOrEmpty(item.Key)) throw new InvalidOperationException("A splatted parameter name cannot be empty.");
+                        if (string.IsNullOrEmpty(item.Key))
+                            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                                "Cannot process argument because the value of argument \"name\" is not valid. " +
+                                "Change the value of the \"name\" argument and run the operation again.", "Argument");
                         var keyName = GetSplatBindingName(item.Key);
-                        var declaration = ResolveParameter(declarations, keyName);
+                        var declaration = Lookup(keyName);
                         var name = declaration?.Name ?? BuiltInParameterName(keyName);
                         if (declarations is not null && declaration is null && !IsCommonParameter(name))
                         {
@@ -908,8 +921,10 @@ internal sealed partial class PowerShellWasmAstExecutor(
                         }
 
                         if (explicitNames.Contains(name)) continue;
-                        if (!splatNames.Add(name)) throw new InvalidOperationException($"Parameter '-{name}' was supplied by more than one splat.");
+                        if (!splatNames.Add(name) && declarations is null)
+                            throw new InvalidOperationException($"Parameter '-{name}' was supplied by more than one splat.");
                         parameters[name] = PowerShellWasmOutput.AsCommandArgument(item.Value);
+                        splatBindings?.Add(new(name, parameters[name]));
                     }
                 }
                 else
@@ -920,7 +935,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 continue;
             }
 
-            var declared = ResolveParameter(declarations, entry.Name);
+            var declared = Lookup(entry.Name);
             var canonicalName = declared?.Name ?? BuiltInParameterName(entry.Name);
             if (!entry.HasValue && index + 1 < evaluatedEntries.Count && evaluatedEntries[index + 1] is { Name: null, IsSplat: false } next)
             {
@@ -957,11 +972,15 @@ internal sealed partial class PowerShellWasmAstExecutor(
                     throw OutNullCommand.BindingError(executionContext, "MissingArgument", $"Missing an argument for parameter '{canonicalName}'.");
                 if (declared is not null && !isSwitch && !entry.HasValue)
                 {
-                    throw new InvalidOperationException($"Missing argument for parameter '-{canonicalName}'.");
+                    var fullType = declared.TypeName is { } type && PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var resolved)
+                        ? resolved : declared.TypeName ?? "System.Object";
+                    throw CommandBindingError(bindingCommand, "MissingArgument",
+                        $"Missing an argument for parameter '{canonicalName}'. Specify a parameter of type '{fullType}' and try again.");
                 }
 
                 parameters[canonicalName] = parameterValue;
             }
+            explicitBindings?.Add(new(canonicalName, parameters[canonicalName]));
         }
 
         arguments.AddRange(unknownSplatArguments);
@@ -971,21 +990,23 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var commonParameters = PowerShellWasmCommonParameters.From(parameters);
         if (scriptBlock is not null)
         {
-            var invocation = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
+            var invocation = new PowerShellWasmCommandContext(executionContext, parameters, arguments, [])
+                { NamedArguments = explicitBindings!.Concat(splatBindings!) };
             return new(commonParameters, hasInput => scriptBlock.CreateCommandProcessor(invocation, hasInput, dotSource),
                 commandAst.MergedStreams, commandAst.SuppressedStreams);
         }
 
         if (function is not null)
         {
-            return new(commonParameters, hasInput => CreateFunctionProcessor(function, parameters, arguments, hasInput, dotSource),
+            return new(commonParameters, hasInput => CreateFunctionProcessor(function, explicitBindings!.Concat(splatBindings!), arguments, hasInput, dotSource, commonParameters),
                 commandAst.MergedStreams, commandAst.SuppressedStreams);
         }
 
         if (command is null)
         {
-            throw PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.CommandNotFound,
-                $"Command '{commandName}' is not registered in this browser runtime.");
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.CommandNotFound,
+                $"Command '{commandName}' is not registered in this browser runtime.", "CommandNotFoundException",
+                targetObject: commandName);
         }
 
         var context = new PowerShellWasmCommandContext(executionContext, parameters, arguments, []);
@@ -1026,20 +1047,41 @@ internal sealed partial class PowerShellWasmAstExecutor(
     private static bool IsSwitchParameter(ParameterDeclarationAst parameter) =>
         parameter.TypeName is not null && NormalizeCastTypeName(parameter.TypeName) == "switch";
 
-    private static ParameterDeclarationAst? ResolveParameter(IReadOnlyList<ParameterDeclarationAst>? declarations, string name)
+    private Exception CommandBindingError(string? commandName, string id, string message, string type = "ParameterBindingException",
+        Exception? inner = null, string? innerType = null) =>
+        executionContext.CreateStatementError("System.Management.Automation." + type, message,
+            commandName is null or "&" ? id : id + "," + commandName, inner, innerType);
+
+    private static readonly ParameterDeclarationAst[] CommonParameterDeclarations =
+    [
+        Common("Verbose", "vb", "switch"), Common("Debug", "db", "switch"),
+        Common("ErrorAction", "ea", PowerShellWasmCommonParameters.ActionPreferenceType),
+        Common("WarningAction", "wa", PowerShellWasmCommonParameters.ActionPreferenceType),
+        Common("InformationAction", "infa", PowerShellWasmCommonParameters.ActionPreferenceType),
+        Common("ProgressAction", "proga", PowerShellWasmCommonParameters.ActionPreferenceType),
+        Common("ErrorVariable", "ev", "string"), Common("WarningVariable", "wv", "string"), Common("InformationVariable", "iv", "string"),
+        Common("OutVariable", "ov", "string"), Common("OutBuffer", "ob", "int"), Common("PipelineVariable", "pv", "string")
+    ];
+
+    private static ParameterDeclarationAst Common(string name, string alias, string type) => new(name, type, null, [alias], []);
+
+    // MergedCommandParameterMetadata.GetMatchingParameter gives an exact name/alias priority, then prefers
+    // a unique declared prefix over competing common parameter prefixes.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MergedCommandParameterMetadata.cs#L445-L566
+    private ParameterDeclarationAst? ResolveParameter(IReadOnlyList<ParameterDeclarationAst>? declarations, string name, bool advanced, string? command)
     {
         if (declarations is null) return null;
-        var exact = declarations.FirstOrDefault(parameter => parameter.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+        var available = advanced ? declarations.Concat(CommonParameterDeclarations) : declarations;
+        var exact = available.FirstOrDefault(parameter => parameter.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
             || parameter.Aliases.Contains(name, StringComparer.OrdinalIgnoreCase));
         if (exact is not null) return exact;
-        var matches = declarations.Where(parameter => parameter.Name.StartsWith(name, StringComparison.OrdinalIgnoreCase)
+        var matches = available.Where(parameter => parameter.Name.StartsWith(name, StringComparison.OrdinalIgnoreCase)
             || parameter.Aliases.Any(alias => alias.StartsWith(name, StringComparison.OrdinalIgnoreCase))).ToArray();
-        return matches.Length switch
-        {
-            0 => null,
-            1 => matches[0],
-            _ => throw new InvalidOperationException($"Parameter '-{name}' is ambiguous.")
-        };
+        if (matches.Length <= 1) return matches.FirstOrDefault();
+        var declared = matches.Where(declarations.Contains).ToArray();
+        if (declared.Length == 1) return declared[0];
+        throw CommandBindingError(command, "AmbiguousParameter", $"Parameter cannot be processed because the parameter name '{name}' is ambiguous. " +
+            $"Possible matches include: {string.Join(" ", matches.Select(p => "-" + p.Name))}.");
     }
 
     private static bool IsCommonSwitch(string name) => name.ToLowerInvariant() is "debug" or "db" or "verbose" or "vb" or "whatif" or "wi";
@@ -1108,7 +1150,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         private readonly PowerShellWasmExecutionContext _context;
         private readonly PowerShellWasmExecutionContext.Activation _caller;
         private readonly PowerShellWasmCommonParameters _common;
-        private readonly PowerShellWasmCommonParameters.Invocation _captures;
+        private PowerShellWasmCommonParameters.Invocation? _captures;
         private readonly MergedStreams _mergedStreams;
         private readonly MergedStreams _suppressedStreams;
         private readonly IPowerShellWasmPipelineProcessor _processor;
@@ -1125,11 +1167,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
             _mergedStreams = prepared.MergedStreams;
             _suppressedStreams = prepared.SuppressedStreams;
             _processor = prepared.CreateProcessor(hasInput);
-            _captures = _common.CreateInvocation(context);
         }
 
+        // Command-line binding and default expressions see caller preferences and variables. A failed
+        // pipeline preparation leaves every stage's common parameter capture variables untouched.
         internal ValueTask PrepareAsync(CancellationToken token) =>
-            _processor.Preparation is { } prepare ? InvokeAsync(prepare, token) : ValueTask.CompletedTask;
+            _processor.Preparation is { } prepare ? prepare(token) : ValueTask.CompletedTask;
+
+        internal void InitializeCaptures() => _captures = _common.CreateInvocation(_context);
 
         internal async ValueTask BeginAsync(CancellationToken token)
         {
@@ -1164,7 +1209,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             using var activation = _context.Activate(_caller);
             using var scriptCaller = _context.WithScriptCaller(_caller);
             using var preferences = _common.Apply(_context);
-            using var diagnostics = _context.ObserveDiagnostics(_captures.ObserveDiagnostic);
+            using var diagnostics = _context.ObserveDiagnostics(_captures!.ObserveDiagnostic);
             using var output = _context.RouteOutput(EmitAsync);
             try { await invoke(token); }
             catch (OperationCanceledException) { throw; }
@@ -1174,7 +1219,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
         private ValueTask EmitAsync(object? record, CancellationToken token)
         {
-            record = _captures.ObserveOutput(record);
+            record = _captures!.ObserveOutput(record);
             if (PowerShellWasmExecutionContext.TryMergeStream(record, _mergedStreams, out var merged, out var information))
                 record = information ? _captures.ObserveOutput(merged) : merged;
             if (PowerShellWasmExecutionContext.IsStreamSuppressed(record, _suppressedStreams)) return ValueTask.CompletedTask;
@@ -1183,17 +1228,18 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 : Next.ProcessAsync(record, token);
         }
 
-        public void Dispose() => _captures.Dispose();
+        public void Dispose() => _captures?.Dispose();
     }
 
     // A command keeps its script frame while downstream consumers run in theirs. Each clause uses
     // the current stage's output and error routes. Native ScriptCommandProcessor.DoBegin/RunClause:
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ScriptCommandProcessor.cs#L323-L431
     private IPowerShellWasmPipelineProcessor CreateFunctionProcessor(
-        PowerShellWasmScriptFunction function, IReadOnlyDictionary<string, object?> parameters,
-        IReadOnlyList<object?> arguments, bool hasInput, bool dotSource)
+        PowerShellWasmScriptFunction function, IEnumerable<KeyValuePair<string, object?>> parameters,
+        IReadOnlyList<object?> arguments, bool hasInput, bool dotSource, PowerShellWasmCommonParameters? common = null)
     {
         var body = function.Body;
+        var parameterSets = body.UsesCmdletBinding ? new ParameterSetSelection(function.Parameters, body.DefaultParameterSetName) : null;
         var end = body.HasNamedBlocks ? body.EndBlock : body;
         var input = new ArrayList();
         PowerShellWasmExecutionContext.VariableFrame? frame = null;
@@ -1208,6 +1254,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["_"] = executionContext.GetRawVariable("_"), ["args"] = executionContext.GetRawVariable("args"),
+                    ["PSCmdlet"] = executionContext.GetRawVariable("PSCmdlet"),
                     ["input"] = executionContext.GetRawVariable("input"), ["PSBoundParameters"] = executionContext.GetRawVariable("PSBoundParameters")
                 }) : executionContext.WithScriptScope(new Dictionary<string, object?>(), function.LocalTypes);
             // Defaults and parameter conversions run in the persistent invocation scope before automatic variables are set.
@@ -1216,10 +1263,13 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 bindInputToFirstParameter: false, variables: null, token, (parameter, value) =>
                     executionContext.SetParameterVariable(parameter, value,
                         retainConstraint: !dotSource && !PowerShellWasmExecutionContext.IsRootScopedParameter(parameter.Name)), function.Name,
-                function.Body.UsesCmdletBinding ? function.Body.PositionalBinding : null);
+                function.Body.UsesCmdletBinding ? function.Body.PositionalBinding : null, common, hasPipelineInput: hasInput, parameterSets: parameterSets);
             executionContext.SetVariable("args", locals["args"]);
             executionContext.SetVariable("PSBoundParameters", locals["PSBoundParameters"]);
-            binding = CreatePipelineParameterBinding(function, locals);
+            binding = CreatePipelineParameterBinding(function, locals, parameterSets);
+            // Command preferences take effect for record binding and the body after command-line
+            // arguments and defaults have bound successfully in the caller's preference environment.
+            using var preferences = body.UsesCmdletBinding ? common?.Apply(executionContext) : null;
             frame = executionContext.CurrentFrame;
         }
 
@@ -1657,8 +1707,13 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             var key = PowerShellWasmOutput.AsNull(await EvaluateExpressionAsync(entry.Key, cancellationToken));
             var value = await EvaluateExpressionAsync(entry.Value, cancellationToken);
-            if (key is null) throw new InvalidOperationException("A hashtable key cannot be null.");
-            if (result.Contains(key)) throw new InvalidOperationException($"Duplicate key '{key}' in hashtable literal.");
+            if (key is null)
+                throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                    "A null key is not allowed in a hash literal.", "InvalidNullKey", targetObject: result);
+            if (result.Contains(key))
+                throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                    $"Duplicate keys '{ToInvariantString(key)}' are not allowed in hash literals.", "DuplicateKeyInHashLiteral",
+                    targetObject: result);
             result.Add(key, value);
         }
     }
@@ -1833,7 +1888,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             {
                 var locals = await CreateParameterLocalsAsync(scriptBlock.Body.Parameters, null, arguments ?? [], input,
                     bindInputToFirstParameter: arguments is null, variables, cancellationToken,
-                    positionalBinding: scriptBlock.Body.UsesCmdletBinding ? scriptBlock.Body.PositionalBinding : null);
+                    positionalBinding: scriptBlock.Body.UsesCmdletBinding ? scriptBlock.Body.PositionalBinding : null,
+                    parameterSets: scriptBlock.Body.UsesCmdletBinding ? new(scriptBlock.Body.Parameters, scriptBlock.Body.DefaultParameterSetName) : null);
                 using var variableScope = executionContext.WithTemporaryVariables(locals);
                 using var pipelineScope = executionContext.WithPipelineItem(input);
                 executionContext.SetParameterConstraints(scriptBlock.Body.Parameters);
@@ -1952,8 +2008,9 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
         var commandBody = new PowerShellWasmScriptFunction("&", scriptBlock.Body.Parameters, scriptBlock.Body with { Parameters = [] });
         return new PowerShellWasmScriptBlock(InvokeAsync, InvokeResultAsync, scriptBlock.Body.Parameters,
-            (context, hasInput, dotSource) => CreateFunctionProcessor(commandBody, context.Parameters, context.Arguments, hasInput, dotSource),
-            InvokeOutputAsync, scriptBlock.SourceText);
+            (context, hasInput, dotSource) => CreateFunctionProcessor(commandBody, context.NamedArguments ?? context.Parameters,
+                context.Arguments, hasInput, dotSource, PowerShellWasmCommonParameters.From(context.Parameters)),
+            InvokeOutputAsync, scriptBlock.SourceText) { UsesCmdletBinding = scriptBlock.Body.UsesCmdletBinding };
     }
 
     // Callback arguments/defaults bind sequentially in the invocation scope; only declared parameters replace
@@ -1988,13 +2045,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
     private async ValueTask<Dictionary<string, object?>> CreateParameterLocalsAsync(
         IReadOnlyList<ParameterDeclarationAst> parameters,
-        IReadOnlyDictionary<string, object?>? namedParameters,
+        IEnumerable<KeyValuePair<string, object?>>? namedParameters,
         IReadOnlyList<object?> arguments,
         object? input,
         bool bindInputToFirstParameter,
         IReadOnlyDictionary<string, object?>? variables,
         CancellationToken cancellationToken,
-        Action<ParameterDeclarationAst, object?>? bindInCurrentScope = null, string? commandName = null, bool? positionalBinding = null)
+        Action<ParameterDeclarationAst, object?>? bindInCurrentScope = null, string? commandName = null, bool? positionalBinding = null,
+        PowerShellWasmCommonParameters? common = null, bool hasPipelineInput = false, ParameterSetSelection? parameterSets = null)
     {
         var locals = variables is null
             ? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
@@ -2002,7 +2060,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var boundParameters = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         var unboundArguments = new List<object?>();
         var argumentIndex = 0;
-        var inputBound = false;
         var parameterValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var parameter in parameters)
@@ -2026,84 +2083,104 @@ internal sealed partial class PowerShellWasmAstExecutor(
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Compiler.cs#L1248-L1275
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Compiler.cs#L1838-L1845
         bool usesAdvancedBinding = positionalBinding.HasValue || parameters.Any(p => p.RemainingArgumentsOption.HasValue);
-        bool hasPositions = usesAdvancedBinding && parameters.Any(p => p.Position.HasValue);
+        bool hasPositions = usesAdvancedBinding && parameters.Any(p => p.Position is not null and not int.MinValue);
         bool implicitPositions = positionalBinding != false && !hasPositions &&
             (!usesAdvancedBinding || !parameters.Any(p => p.NamedParameterSets.Count > 0));
-        IEnumerable<ParameterDeclarationAst> bindingOrder = hasPositions
-            ? parameters.OrderBy(p => p.Position ?? int.MaxValue) : parameters;
-        foreach (var parameter in bindingOrder)
+        // Bind the named arguments first, including their conversions, before examining unbound positional slots.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/CmdletParameterBinderController.cs#L217-L249
+        if (namedParameters is not null)
         {
-            var parameterName = parameter.Name;
-            object? value;
-            var wasBound = false;
-            var hasValue = false;
-            var isPositional = false;
-            if (TryGetNamedParameterValue(namedParameters, parameter, out var namedValue))
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, value) in namedParameters)
             {
-                value = namedValue;
-                wasBound = true;
-                hasValue = true;
-            }
-            else if (!parameter.ValueFromRemainingArguments &&
-                (parameter.Position.HasValue || (implicitPositions && !IsSwitchParameter(parameter))) &&
-                TryTakePositionalArgument(arguments, ref argumentIndex, unboundArguments, out value))
-            {
-                wasBound = true;
-                hasValue = true;
-                isPositional = true;
-            }
-            else if (!parameter.ValueFromRemainingArguments && !IsSwitchParameter(parameter) && bindInputToFirstParameter && !inputBound)
-            {
-                value = input;
-                inputBound = true;
-                wasBound = true;
-                hasValue = true;
-            }
-            else
-            {
-                continue;
-            }
-
-            try { value = ConvertParameterValue(parameter, value, hasValue, isPositional); }
-            catch (InvalidOperationException error) when (isPositional && IsSwitchParameter(parameter))
-            {
-                throw BindingError("ParameterBindingArgumentTransformationException", "ParameterArgumentTransformationError",
-                    $"Cannot process argument transformation on parameter '{parameter.Name}'. {error.Message}");
-            }
-            ValidateParameterValue(parameter, value);
-            // Successful dot-sourced bindings survive a later parameter conversion/validation failure.
-            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/scriptparameterbinder.cs#L101-L135
-            BindParameter(parameter, value);
-            if (wasBound)
-            {
-                boundParameters[parameterName] = value;
+                if (!seen.Add(name))
+                    throw CommandBindingError(commandName, "ParameterAlreadyBound", $"Cannot bind parameter because parameter '{name}' is specified more than once. " +
+                        "To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".");
+                if (parameters.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } declared)
+                {
+                    BindArgument(declared, value);
+                    if (parameterSets?.Narrow(declared) == false) throw CommandBindingError(commandName, "AmbiguousParameterSet", AmbiguousSetMessage);
+                }
+                else if (usesAdvancedBinding && common is not null && name is "ErrorAction" or "WarningAction" or "InformationAction" or "ProgressAction")
+                    boundParameters[name] = common.BindActionPreference(name, value, (id, message) => CommandBindingError(commandName, id, message));
             }
         }
+
+        var available = parameters.Where(p => !boundParameters.ContainsKey(p.Name) &&
+            (parameterSets?.Allows(p, a => !a.Remaining) ?? !p.ValueFromRemainingArguments)).ToArray();
+        if (hasPositions && arguments.Count > 0)
+        {
+            // EvaluateUnboundPositionalParameters rejects conflicting positions even if the first argument would
+            // use a different slot. Parameters in distinct sets can share a slot and try the same input value.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderController.cs#L709-L748
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderController.cs#L1102-L1220
+            var slots = available.SelectMany(p => (p.SetAttributes.Count == 0 ? [new(null, p.Position, false, false, false)] : p.SetAttributes)
+                .Where(a => a.Position is not null and not int.MinValue && !a.Remaining && (parameterSets?.Allows(p, b => b == a) ?? true))
+                .Select(a => (Parameter: p, Attribute: a))).GroupBy(entry => entry.Attribute.Position).OrderBy(g => g.Key).ToArray();
+            foreach (var slot in slots)
+            {
+                var sets = new HashSet<string?>(StringComparer.OrdinalIgnoreCase);
+                if (slot.Any(e => !sets.Add(e.Attribute.Set)))
+                    throw CommandBindingError(commandName, "AmbiguousPositionalParameterNoName", "Cannot bind positional parameters because no names were given.");
+            }
+            foreach (var slot in slots)
+            {
+                bool AtSlot(ParameterSetAttribute a) => a.Position == slot.Key && !a.Remaining;
+                var choices = slot.Select(e => e.Parameter).Distinct().Where(p => parameterSets?.Allows(p, AtSlot) != false).ToArray();
+                if (choices.Length == 0) continue;
+                if (!TryTakePositionalArgument(arguments, ref argumentIndex, unboundArguments, out var value)) break;
+                var exact = choices.Where(p => CanBindPosition(p, value, coerce: false)).ToArray();
+                if (exact.Length == 0 && choices.Length > 1)
+                    exact = choices.Where(p => CanBindPosition(p, value, coerce: true)).ToArray();
+                var matches = exact.Length > 0 ? exact : choices;
+                foreach (var p in parameterSets?.PreferDefault(matches, p => p, AtSlot) ?? matches)
+                {
+                    BindArgument(p, value, isPositional: true);
+                    if (parameterSets?.Narrow(p, AtSlot) == false) throw CommandBindingError(commandName, "AmbiguousParameterSet", AmbiguousSetMessage);
+                }
+            }
+        }
+        else if (implicitPositions)
+            foreach (var p in available.Where(p => !IsSwitchParameter(p)))
+            {
+                if (!TryTakePositionalArgument(arguments, ref argumentIndex, unboundArguments, out var value)) break;
+                BindArgument(p, value, isPositional: true);
+            }
+
+        if (bindInputToFirstParameter && available.FirstOrDefault(p => !IsSwitchParameter(p) && !boundParameters.ContainsKey(p.Name)) is { } inputParameter)
+            BindArgument(inputParameter, input);
 
         unboundArguments.AddRange(arguments.Skip(argumentIndex).Select(value => value is UnboundCommandArgument token ? token.Value : value));
         if (usesAdvancedBinding && unboundArguments.Count != 0)
         {
-            var candidates = parameters.Where(p => p.ValueFromRemainingArguments && !boundParameters.ContainsKey(p.Name)).ToArray();
+            var candidates = parameters.Where(p => !boundParameters.ContainsKey(p.Name) &&
+                (parameterSets?.Allows(p, a => a.Remaining) ?? p.ValueFromRemainingArguments)).ToArray();
             if (candidates.Length != 1)
             {
-                var (id, detail) = candidates.Length > 1 ? ("AmbiguousParameterSet", "Cannot resolve the parameter set for remaining arguments.")
-                    : unboundArguments[0] is string name && executionContext.GetSplatParameterName(name) is { } unknown
+                if (candidates.Length > 1 || parameterSets?.Finish(parameters, AlreadyBound, hasPipelineInput, begin: true) == false)
+                    throw CommandBindingError(commandName, "AmbiguousParameterSet", AmbiguousSetMessage);
+                var (id, detail) = unboundArguments[0] is string name && executionContext.GetSplatParameterName(name) is { } unknown
                         ? ("NamedParameterNotFound", $"A parameter cannot be found that matches parameter name '{unknown}'.")
                         : ("PositionalParameterNotFound", $"A positional parameter cannot be found that accepts argument '{ToInvariantString(unboundArguments[0])}'.");
-                throw BindingError("ParameterBindingException", id, detail);
+                throw CommandBindingError(commandName, id, detail);
             }
             var remainingParameter = candidates[0];
-            object? value;
-            try { value = BindRemainingArguments(remainingParameter, unboundArguments); }
-            catch (Exception error) when (error is InvalidOperationException or FormatException or InvalidCastException or OverflowException or ArgumentException)
-            {
-                throw BindingError("ParameterBindingArgumentTransformationException", "ParameterArgumentTransformationError",
-                    $"Cannot process argument transformation on parameter '{remainingParameter.Name}'. {error.Message}");
-            }
-            ValidateParameterValue(remainingParameter, value);
-            BindParameter(remainingParameter, value);
-            boundParameters[remainingParameter.Name] = value;
+            BindArgument(remainingParameter, unboundArguments, remaining: true);
+            parameterSets?.Narrow(remainingParameter, a => a.Remaining);
         }
+
+        if (parameterSets is not null)
+        {
+            if (!parameterSets.Finish(parameters, AlreadyBound, hasPipelineInput, begin: true))
+                throw CommandBindingError(commandName, "AmbiguousParameterSet", AmbiguousSetMessage);
+            locals["PSCmdlet"] = parameterSets.Cmdlet;
+            if (bindInCurrentScope is not null) executionContext.SetVariable("PSCmdlet", parameterSets.Cmdlet);
+        }
+        var missing = parameters.Where(p => p.IsMandatoryInSet(parameterSets?.Selected) && !boundParameters.ContainsKey(p.Name) &&
+            !(hasPipelineInput && (parameterSets?.Allows(p, a => a.ByValue || a.ByProperty) ??
+                (p.ValueFromPipeline || p.ValueFromPipelineByPropertyName)))).Select(p => p.Name).ToArray();
+        if (missing.Length != 0) throw CommandBindingError(commandName, "MissingMandatoryParameter",
+            $"Cannot process command because of one or more missing mandatory parameters: {string.Join(" ", missing)}.");
 
         foreach (var parameter in parameters)
         {
@@ -2112,9 +2189,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             {
                 var value = await EvaluateParameterDefaultAsync(parameter.DefaultValue,
                     bindInCurrentScope is null ? locals : null, cancellationToken);
-                value = ConvertParameterValue(parameter, value, hasValue: true);
-                ValidateParameterValue(parameter, value);
-                parameterValues[parameter.Name] = value;
+                try { parameterValues[parameter.Name] = ConvertParameterValue(parameter, value, hasValue: true); }
+                catch (Exception error) when (IsParameterConversionError(error)) { throw TransformationError(parameter, value, error); }
             }
             else if (parameter.AdditionalTypeNames.Count > 0)
             {
@@ -2127,12 +2203,44 @@ internal sealed partial class PowerShellWasmAstExecutor(
         locals["args"] = usesAdvancedBinding ? Array.Empty<object?>() : unboundArguments.ToArray();
         return locals;
 
-        Exception BindingError(string type, string id, string message)
+        bool AlreadyBound(ParameterDeclarationAst parameter) => boundParameters.ContainsKey(parameter.Name);
+
+        bool CanBindPosition(ParameterDeclarationAst p, object? value, bool coerce)
         {
-            var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, message);
-            executionContext.RecordException(error)["FullyQualifiedErrorId"] = commandName is null or "&" ? id : id + "," + commandName;
-            return error;
+            if (!coerce) return p.TypeName is null || TryBindParameterWithoutCoercion(p.TypeName, ref value, out _);
+            try { ConvertParameterValue(p, value, true, isPositional: true); return true; }
+            catch (Exception error) when (IsParameterConversionError(error)) { return false; }
         }
+
+        void BindArgument(ParameterDeclarationAst p, object? argument, bool isPositional = false, bool remaining = false)
+        {
+            object? value;
+            try
+            {
+                if (usesAdvancedBinding && !remaining && p.TypeName is not null && argument is not null)
+                {
+                    var type = NormalizeCastTypeName(p.TypeName);
+                    if (type == "string" && argument is Array) throw new InvalidCastException("Cannot convert value to type System.String.");
+                    if (type is "arraylist" or "system.collections.arraylist" && argument is not ArrayList)
+                        argument = argument is ICollection collection ? new ArrayList(collection) :
+                            throw new InvalidCastException($"Cannot convert the \"{ToInvariantString(argument)}\" value of type " +
+                                $"\"{argument.GetType().FullName}\" to type \"System.Collections.ArrayList\".");
+                }
+                value = remaining ? BindRemainingArguments(p, unboundArguments) : ConvertParameterValue(p, argument, true, isPositional);
+            }
+            catch (Exception error) when (IsParameterConversionError(error)) { throw TransformationError(p, argument, error); }
+            if (ParameterValidationError(p, value) is { } validation)
+                throw CommandBindingError(commandName, "ParameterArgumentValidationError", validation, "ParameterBindingValidationException");
+            if (MandatoryArgumentError(p, value) is { } mandatory)
+                throw CommandBindingError(commandName, mandatory.Id, mandatory.Message, "ParameterBindingValidationException");
+            // Dot-sourced arguments that bound before a later error remain visible in the caller.
+            BindParameter(p, value);
+            boundParameters[p.Name] = value;
+        }
+
+        Exception TransformationError(ParameterDeclarationAst p, object? value, Exception error) =>
+            CommandBindingError(commandName, "ParameterArgumentTransformationError", ParameterTransformationError(p, value, error),
+                "ParameterBindingArgumentTransformationException", error, "System.Management.Automation.ArgumentTransformationMetadataException");
     }
 
     // CmdletParameterBinderController binds leftovers only after named and positional binding. A single
@@ -2168,31 +2276,26 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return false;
     }
 
-    private static bool TryGetNamedParameterValue(
-        IReadOnlyDictionary<string, object?>? namedParameters,
-        ParameterDeclarationAst parameter,
-        out object? value)
+    private static bool IsParameterConversionError(Exception error) =>
+        error is InvalidOperationException or InvalidCastException or ArgumentException or FormatException or OverflowException;
+
+    private static string ParameterTransformationError(ParameterDeclarationAst p, object? value, Exception error)
     {
-        value = null;
-        if (namedParameters is null)
+        var detail = error.Message;
+        var cause = error.GetBaseException();
+        if (cause is FormatException or OverflowException && p.TypeName is { } type &&
+            PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var fullType))
         {
-            return false;
+            // Retain the original numeric input, including suffixes, across native and resource-trimmed browser builds.
+            var reason = cause is FormatException && value is string text &&
+                NormalizeCastTypeName(type) is "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or
+                    "long" or "ulong" or "float" or "double" or "decimal" or "bigint"
+                ? $"The input string '{text}' was not in a correct format." : cause.Message;
+            detail = $"Cannot convert value \"{ToInvariantString(value)}\" to type \"{fullType}\". Error: \"{reason}\"";
         }
-
-        if (namedParameters.TryGetValue(parameter.Name, out value))
-        {
-            return true;
-        }
-
-        foreach (var alias in parameter.Aliases)
-        {
-            if (namedParameters.TryGetValue(alias, out value))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        else if (IsSwitchParameter(p) && value is not null)
+            detail = $"Cannot convert the \"{ToInvariantString(value)}\" value of type \"{value.GetType().FullName}\" to type \"System.Management.Automation.SwitchParameter\".";
+        return $"Cannot process argument transformation on parameter '{p.Name}'. {detail}";
     }
 
     // Adapt PowerShell's ordered argument converters using only allowlisted browser-safe types. Positional binding
@@ -2201,6 +2304,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Compiler.cs#L1812-L1865
     private object? ConvertParameterValue(ParameterDeclarationAst parameter, object? value, bool hasValue, bool isPositional = false)
     {
+        if (isPositional && parameter.TypeName is not null &&
+            TryBindParameterWithoutCoercion(parameter.TypeName, ref value, out var uncoerced)) return uncoerced;
         if (parameter.AdditionalTypeNames.Count == 0)
             return ConvertSingleParameterValue(parameter, value, hasValue);
         if (!hasValue)
@@ -2209,8 +2314,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             // Native missing reference defaults are not marked IsSet and do not run argument transformations.
             if (value is null) return null;
         }
-        if (isPositional && parameter.TypeName is not null &&
-            TryBindParameterWithoutCoercion(parameter.TypeName, ref value, out var uncoerced)) return uncoerced;
         foreach (var typeName in parameter.GetTypeNames().Reverse())
             value = executionContext.CompleteStringConversion(typeName, ConvertConstrainedValue(typeName, value, executionContext.OutputFieldSeparator));
         return value;
@@ -2271,18 +2374,57 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
     private static void ValidateParameterValue(ParameterDeclarationAst parameter, object? value)
     {
-        if (GetInvalidSetValue(parameter, value) is not null)
-            throw new InvalidOperationException(
-                $"Parameter '{parameter.Name}' failed ValidateSet. Expected one of: {string.Join(", ", parameter.ValidateSet)}.");
+        if (ParameterValidationError(parameter, value) is { } message) throw new InvalidOperationException(message);
     }
 
-    private static string? GetInvalidSetValue(ParameterDeclarationAst parameter, object? value)
+    // ParameterBinderBase validates the converted value when a parameter is mandatory in any set.
+    // Only a declared string rejects empty text; declared collections validate their direct elements once.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderBase.cs#L538-L545
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderBase.cs#L688-L818
+    private static (string Id, string Message)? MandatoryArgumentError(ParameterDeclarationAst parameter, object? value)
+    {
+        if (parameter.MandatoryParameterSets.Count == 0) return null;
+        var type = NormalizeCastTypeName(parameter.TypeName ?? "object");
+        if (PowerShellWasmOutput.AsNull(value) is null) return parameter.AllowsNull ? null : Error("Null", "null");
+        if (type == "string" && value is "" && !parameter.AllowsEmptyString) return Error("EmptyString", "an empty string");
+        if (value is not IList list) return null;
+        var array = type.EndsWith("[]", StringComparison.Ordinal);
+        var element = array ? type[..^2] : null;
+        if (!array)
+        {
+            if (!PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var fullName)) return null;
+            if (fullName.StartsWith("System.Collections.Generic.List[", StringComparison.Ordinal))
+                element = NormalizeCastTypeName(fullName[(fullName.IndexOf('[') + 1)..^1]);
+            else if (fullName != "System.Collections.ArrayList") return null;
+        }
+        if (list.Count == 0 && !parameter.AllowsEmptyCollection)
+            return array ? Error("EmptyArray", "an empty array") : Error("EmptyCollection", "an empty collection");
+        foreach (var item in list)
+        {
+            if (PowerShellWasmOutput.AsNull(item) is null && !parameter.AllowsNull) return Error("Null", "null");
+            if (element == "string" && item is "" && !parameter.AllowsEmptyString) return Error("EmptyString", "an empty string");
+        }
+        return null;
+
+        (string, string) Error(string kind, string description) =>
+            ("ParameterArgumentValidationError" + kind + "NotAllowed", $"Cannot bind argument to parameter '{parameter.Name}' because it is {description}.");
+    }
+
+    private static string? ParameterValidationError(ParameterDeclarationAst parameter, object? value)
     {
         if (parameter.ValidateSet.Count == 0) return null;
+        var prefix = $"Cannot validate argument on parameter '{parameter.Name}'. ";
+        if (PowerShellWasmOutput.AsNull(value) is null)
+            return prefix + "The argument is null, empty, or an element of the argument collection contains a null value. " +
+                "Supply a collection that does not contain any null values and then try the command again.";
         foreach (var item in Enumerate(value))
         {
+            if (PowerShellWasmOutput.AsNull(item) is null)
+                return prefix + "The argument is null. Provide a valid value for the argument, and then try running the command again.";
             var text = ToInvariantString(item);
-            if (!parameter.ValidateSet.Contains(text, StringComparer.OrdinalIgnoreCase)) return text;
+            if (!parameter.ValidateSet.Contains(text, StringComparer.OrdinalIgnoreCase))
+                return prefix + $"The argument \"{text}\" does not belong to the set \"{string.Join(",", parameter.ValidateSet)}\" specified by " +
+                    "the ValidateSet attribute. Supply an argument that is in the set and then try the command again.";
         }
         return null;
     }
@@ -2316,8 +2458,131 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var value = await EvaluateExpressionAsync(cast.Operand, cancellationToken);
         var type = NormalizeCastTypeName(cast.TypeName);
         if (type == "string" && value is IEnumerator) return ToExpandableString(value);
+        var isArray = type.EndsWith("[]", StringComparison.Ordinal);
+        var scalar = isArray ? type[..^2] : type;
+        if (scalar is "sbyte" or "byte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong"
+            or "float" or "double" or "decimal" or "bigint" or "char" or "switch")
+        {
+            if (!isArray) return CastPrimitive(scalar, value);
+            return CastArrayValue(scalar, value, item => CastPrimitive(scalar, item, wrapScalar: !IsOperatorCollection(value)));
+        }
+        if (!isArray && scalar is "datetime" or "system.datetime" or "datetimeoffset" or "system.datetimeoffset" or "timespan" or "system.timespan")
+            return CastTemporal(scalar, value);
         return executionContext.CompleteStringConversion(type, CastValue(cast.TypeName, value));
     }
+
+    private object? CastTemporal(string type, object? value)
+    {
+        PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var fullName);
+        if (PowerShellWasmOutput.AsNull(value) is null)
+            throw CastError("nullToObjectInvalidCast", $"Cannot convert null to type \"{fullName}\".");
+        if (value is string text)
+        {
+            try { return CastValueCore(type, text); }
+            catch (FormatException error)
+            {
+                var reason = error.Message;
+                // The trimmed BCL appends format arguments to the resource key, including the parser's word offset.
+                // https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/Common/src/System/SR.cs#L66-L92
+                var unknownWord = $"Format_UnknownDateTimeWord, {text}, ";
+                if (reason.StartsWith(unknownWord, StringComparison.Ordinal))
+                    reason = $"The string '{text}' was not recognized as a valid DateTime. There is an unknown word starting at index '{reason[unknownWord.Length..]}'.";
+                else if (reason.StartsWith("Format_", StringComparison.Ordinal))
+                {
+                    reason = fullName == "System.TimeSpan" ? $"String '{text}' was not recognized as a valid TimeSpan."
+                        : $"String '{text}' was not recognized as a valid DateTime.";
+                }
+                throw CastError("InvalidCastParseTargetInvocationWithFormatProvider", ConversionMessage(text, fullName, reason));
+            }
+        }
+        return CastValue(type, value);
+    }
+
+    // LanguagePrimitives selects the diagnostic by conversion path (string parsing, IConvertible, or final cast).
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/LanguagePrimitives.cs
+    private object? CastPrimitive(string type, object? value, bool wrapScalar = false)
+    {
+        value = PowerShellWasmOutput.AsNull(value);
+        try { return CastScalarValue(type, value); }
+        catch (Exception error) when (error is FormatException or OverflowException or InvalidCastException or InvalidOperationException)
+        {
+            PowerShellWasmDotNetBridge.TryResolveTypeName(type, out var target);
+            var (id, message) = PrimitiveCastDiagnostic(value, target, error);
+            if (wrapScalar && id != "ConvertToFinalInvalidCastException")
+                throw CastError("InvalidCastExceptionScalarToArray", ConversionMessage(ToInvariantString(value), target + "[]", message));
+            if (wrapScalar)
+                message = message.Replace($"to type \"{target}\"", $"to type \"{target}[]\"", StringComparison.Ordinal);
+            throw CastError(id, message);
+        }
+    }
+
+    private Exception CastError(string id, string message) => executionContext.CreateStatementError(
+        PowerShellWasmExceptionTypes.Runtime, message, id, new InvalidCastException(message), PowerShellWasmExceptionTypes.InvalidCast);
+
+    private static string ConversionMessage(string value, string target, string reason) =>
+        $"Cannot convert value \"{value}\" to type \"{target}\". Error: \"{reason}\"";
+
+    private static (string Id, string Message) PrimitiveCastDiagnostic(object? value, string target, Exception error)
+    {
+        var text = ConversionDisplayText(value);
+        var source = value is null ? null : PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(value);
+        if (target == "System.Numerics.BigInteger" && TryGetNonfiniteNumber(value, out var nonfinite))
+            return ("InvalidCastConstructorException", ConversionMessage(text, target, BigIntegerNonfiniteReason(nonfinite)));
+        if (value is string && target != "System.Management.Automation.SwitchParameter")
+        {
+            if (target == "System.Char") return ("InvalidCastParseTargetInvocation",
+                ConversionMessage(text, target, "String must be exactly one character long."));
+            var reason = target == "System.Numerics.BigInteger" ? "The value could not be parsed."
+                : error is OverflowException && BigInteger.TryParse(text, NumberStyles.Integer | NumberStyles.AllowThousands,
+                    CultureInfo.InvariantCulture, out _) ? NumericOverflowMessage(target)
+                : $"The input string '{text}' was not in a correct format.";
+            var id = target switch
+            {
+                "System.Decimal" => "InvalidCastFromStringToDecimal",
+                "System.Double" or "System.Single" => "InvalidCastFromStringToDoubleOrSingle",
+                _ => "InvalidCastFromStringToInteger"
+            };
+            return (id, ConversionMessage(text, target, reason));
+        }
+        if (error is OverflowException || target == "System.Char" && value is not null && (IsNumericValue(value) || value is bool))
+        {
+            var reason = error is OverflowException ? NumericOverflowMessage(target)
+                : value is BigInteger ? "Object must implement IConvertible." : $"Invalid cast from '{source?[(source.LastIndexOf('.') + 1)..]}' to 'Char'.";
+            return (value is BigInteger && error is OverflowException ? "InvalidCastTargetInvocationExceptionop_Explicit" : "InvalidCastIConvertible",
+                ConversionMessage(text, target, reason));
+        }
+        return ("ConvertToFinalInvalidCastException", $"Cannot convert the \"{text}\" value of type \"{source}\" to type \"{target}\".");
+    }
+
+    private static string NumericOverflowMessage(string target)
+    {
+        var description = target switch
+        {
+            "System.Byte" => "an unsigned byte", "System.SByte" => "a signed byte", "System.Char" => "a character",
+            "System.Int16" => "an Int16", "System.Int32" => "an Int32", "System.Int64" => "an Int64",
+            _ => "a " + target[(target.LastIndexOf('.') + 1)..]
+        };
+        return $"Value was either too large or too small for {description}.";
+    }
+
+    private static bool TryGetNonfiniteNumber(object? value, out double number)
+    {
+        number = value switch { double d => d, float f => f, _ => 0 };
+        return !double.IsFinite(number);
+    }
+
+    private static string ConversionDisplayText(object? value)
+    {
+        if (!TryGetNonfiniteNumber(value, out var number)) return ToInvariantString(value);
+        // Native conversion diagnostics interpolate the value in the host's culture. The invariant browser
+        // build supplies the English diagnostic symbols used by PowerShell's en-US host.
+        if (double.IsInfinity(number) && CultureInfo.CurrentCulture.Equals(CultureInfo.InvariantCulture))
+            return number < 0 ? "-∞" : "∞";
+        return number.ToString(CultureInfo.CurrentCulture);
+    }
+
+    private static string BigIntegerNonfiniteReason(double number) =>
+        double.IsNaN(number) ? "The value is not a number." : "BigInteger cannot represent infinity.";
 
     private static object? CastValue(string typeName, object? value)
     {
@@ -2400,7 +2665,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 throw new InvalidOperationException($"Variable failed ValidateSet. Expected one of: {string.Join(", ", validValues)}.");
     }
 
-    private static object? CastArrayValue(string elementType, object? value)
+    private static object? CastArrayValue(string elementType, object? value, Func<object?, object?>? convertElement = null)
     {
         if (PowerShellWasmOutput.AsNull(value) is null) return null;
         if (elementType == "char" && value is string text) return text.ToCharArray();
@@ -2427,7 +2692,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             _ => false
         };
         if (alreadyAssignable) return value;
-        var values = Enumerate(value).Select(item => CastScalarValue(elementType, item)).ToArray();
+        var values = Enumerate(value).Select(convertElement ?? (item => CastScalarValue(elementType, item))).ToArray();
         return elementType switch
         {
             "byte" => values.Select(item => Convert.ToByte(item, CultureInfo.InvariantCulture)).ToArray(),
@@ -2768,22 +3033,27 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return InvokeInstanceMethod(receiver is string textReceiver ? executionContext.AsPlainString(textReceiver) : receiver, memberName, arguments);
     }
 
-    private static object? InvokeInstanceMethod(object? receiver, string memberName, IReadOnlyList<object?> arguments)
+    private object? InvokeInstanceMethod(object? receiver, string memberName, IReadOnlyList<object?> arguments)
     {
         receiver = PowerShellWasmOutput.AsNull(receiver);
-        if (receiver is null) throw new InvalidOperationException("You cannot call a method on a null-valued expression.");
+        if (receiver is null) throw InvokeMethodOnNull();
         if (PowerShellWasmDotNetBridge.TryGetInstanceMember(receiver, memberName, out var method) &&
-            PowerShellWasmDotNetBridge.TryInvoke(method, arguments, out var value)) return value;
+            PowerShellWasmDotNetBridge.TryInvoke(method, arguments, out var value, executionContext)) return value;
         if (TryInvokeEnumeratedMethods(receiver, memberName, arguments, out value)) return value;
         throw MissingInstanceMethod(memberName);
     }
 
+    // PSInvokeMemberBinder reports InvokeMethodOnNull for both direct calls and null members reached during enumeration.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L6695-L6698
+    private InvalidOperationException InvokeMethodOnNull() => executionContext.CreateStatementError(
+        PowerShellWasmExceptionTypes.Runtime, "You cannot call a method on a null-valued expression.", "InvokeMethodOnNull");
+
     private static InvalidOperationException MissingInstanceMethod(string name) =>
         new($"Method '{name}' is not available on this value in the browser-safe runtime.");
 
-    private static object? InvokeMethodTarget(object? target, IReadOnlyList<object?> arguments)
+    private object? InvokeMethodTarget(object? target, IReadOnlyList<object?> arguments)
     {
-        if (PowerShellWasmDotNetBridge.TryInvoke(target, arguments, out var value))
+        if (PowerShellWasmDotNetBridge.TryInvoke(target, arguments, out var value, executionContext))
         {
             return value;
         }
@@ -3022,7 +3292,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return new object?[] { head, remainder.ToArray() };
     }
 
-    private static bool TryInvokeEnumeratedMethods(
+    private bool TryInvokeEnumeratedMethods(
         object target,
         string memberName,
         IReadOnlyList<object?> arguments,
@@ -3047,10 +3317,9 @@ internal sealed partial class PowerShellWasmAstExecutor(
             {
                 foreach (var item in Enumerate(receiver))
                 {
-                    if (PowerShellWasmOutput.AsNull(item) is null)
-                        throw new InvalidOperationException("You cannot call a method on a null-valued expression.");
+                    if (PowerShellWasmOutput.AsNull(item) is null) throw InvokeMethodOnNull();
                     if (PowerShellWasmDotNetBridge.TryGetInstanceMember(item!, memberName, out var method) &&
-                        PowerShellWasmDotNetBridge.TryInvoke(method, arguments, out var itemValue))
+                        PowerShellWasmDotNetBridge.TryInvoke(method, arguments, out var itemValue, executionContext))
                     {
                         foundMethod = true;
                         selected.AddRange(PowerShellWasmOutput.Enumerate(itemValue));
@@ -3088,12 +3357,9 @@ internal sealed partial class PowerShellWasmAstExecutor(
     // Native slicing preserves array identity and filters only AutomationNull, not actual null values.
     // Direct comma indexes on non-array indexers retain failed slots; one enumerable index filters them.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L4001-L4530
-    private object? EvaluateIndex(object? target, object? indexValue, bool keyOnly = false, bool multipleIndexes = false)
+    private object? EvaluateIndex(object? receiver, object? key, bool keyOnly = false, bool multipleIndexes = false)
     {
-        target = PowerShellWasmOutput.AsNull(target);
-        indexValue = PowerShellWasmOutput.AsNull(indexValue);
-        if (target is null) throw new InvalidOperationException("Cannot index into a null array.");
-        if (indexValue is null) throw new InvalidOperationException("Index operation failed; the array index evaluated to null.");
+        var (target, indexValue) = IndexOperands(receiver, key);
         if (TryGetDictionaryIndex(target, indexValue, keyOnly, multipleIndexes, out var dictionaryValue))
         {
             return dictionaryValue;
@@ -3116,7 +3382,12 @@ internal sealed partial class PowerShellWasmAstExecutor(
             // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Text.RegularExpressions/src/System/Text/RegularExpressions/GroupCollection.cs#L38-L40
             if (target is GroupCollection namedGroups && item is string groupName) return namedGroups[groupName];
             // An unavailable conversion is an error; a supported conversion that fails returns a missing slot.
-            if (!CanConvertIndex(item)) throw new InvalidOperationException("The index cannot be converted to System.Int32.");
+            if (!CanConvertIndex(item))
+            {
+                if (target is not (Array or string)) return PowerShellWasmOutput.NoOutput;
+                // PSGetIndexBinder uses the receiver in this diagnostic when no integer conversion exists for the key.
+                throw IndexConversionError(target);
+            }
             try
             {
                 var position = (int)ConvertNumericValue("int", item);
@@ -3142,7 +3413,16 @@ internal sealed partial class PowerShellWasmAstExecutor(
     private static bool CanConvertIndex(object? value) =>
         value is null or bool or char or string or PowerShellWasmSwitchParameter || IsNumericValue(value);
 
-    private static bool TryGetDictionaryIndex(object? target, object? index, bool keyOnly, bool multipleIndexes, out object? value)
+    private (object Target, object Index) IndexOperands(object? receiver, object? key) =>
+        (PowerShellWasmOutput.AsNull(receiver) ?? throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+            "Cannot index into a null array.", "NullArray"),
+         PowerShellWasmOutput.AsNull(key) ?? throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+            "Index operation failed; the array index evaluated to null.", "NullArrayIndex"));
+
+    private Exception IndexConversionError(object value) => CastError("ConvertToFinalInvalidCastException",
+        $"Cannot convert the \"{ConversionDisplayText(value)}\" value of type \"{PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(value)}\" to type \"System.Int32\".");
+
+    private static bool TryGetDictionaryIndex(object target, object index, bool keyOnly, bool multipleIndexes, out object? value)
     {
         value = null;
         if (target is PowerShellWasmCustomObject) return false;
@@ -3154,8 +3434,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             return false;
         }
-        index = PowerShellWasmOutput.AsNull(index);
-        if (index is null) throw new InvalidOperationException("The dictionary index cannot be null.");
         var slicing = IsOperatorCollection(index);
         object? Read(object? key)
         {
@@ -3279,8 +3557,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             or PowerShellWasmBinaryOperator.LessThanOrEqual
             or PowerShellWasmBinaryOperator.Like
             or PowerShellWasmBinaryOperator.NotLike
-            or PowerShellWasmBinaryOperator.Match
-            or PowerShellWasmBinaryOperator.NotMatch
             or PowerShellWasmBinaryOperator.CaseSensitiveEqual
             or PowerShellWasmBinaryOperator.CaseSensitiveNotEqual
             or PowerShellWasmBinaryOperator.CaseSensitiveGreaterThan
@@ -3288,9 +3564,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             or PowerShellWasmBinaryOperator.CaseSensitiveLessThan
             or PowerShellWasmBinaryOperator.CaseSensitiveLessThanOrEqual
             or PowerShellWasmBinaryOperator.CaseSensitiveLike
-            or PowerShellWasmBinaryOperator.CaseSensitiveNotLike
-            or PowerShellWasmBinaryOperator.CaseSensitiveMatch
-            or PowerShellWasmBinaryOperator.CaseSensitiveNotMatch;
+            or PowerShellWasmBinaryOperator.CaseSensitiveNotLike;
 
     private bool ApplyCollectionComparison(object? item, PowerShellWasmBinaryOperator op, object? right) =>
         op switch
@@ -3303,8 +3577,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.LessThanOrEqual => CompareValues(item, right, caseSensitive: false) <= 0,
             PowerShellWasmBinaryOperator.Like => WildcardMatch(item, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotLike => !WildcardMatch(item, right, caseSensitive: false),
-            PowerShellWasmBinaryOperator.Match => RegexIsMatch(item, right, caseSensitive: false),
-            PowerShellWasmBinaryOperator.NotMatch => !RegexIsMatch(item, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.CaseSensitiveEqual => ValuesEqual(item, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotEqual => !ValuesEqual(item, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveGreaterThan => CompareValues(item, right, caseSensitive: true) > 0,
@@ -3313,8 +3585,6 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.CaseSensitiveLessThanOrEqual => CompareValues(item, right, caseSensitive: true) <= 0,
             PowerShellWasmBinaryOperator.CaseSensitiveLike => WildcardMatch(item, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotLike => !WildcardMatch(item, right, caseSensitive: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveMatch => RegexIsMatch(item, right, caseSensitive: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveNotMatch => !RegexIsMatch(item, right, caseSensitive: true),
             _ => false
         };
 
@@ -3342,8 +3612,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.LessThanOrEqual => CompareValues(left, right, caseSensitive: false) <= 0,
             PowerShellWasmBinaryOperator.Like => WildcardMatch(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotLike => !WildcardMatch(left, right, caseSensitive: false),
-            PowerShellWasmBinaryOperator.Match => RegexMatch(left, right, caseSensitive: false),
-            PowerShellWasmBinaryOperator.NotMatch => !RegexMatch(left, right, caseSensitive: false),
+            PowerShellWasmBinaryOperator.Match => MatchOperator(left, right, caseSensitive: false, negate: false),
+            PowerShellWasmBinaryOperator.NotMatch => MatchOperator(left, right, caseSensitive: false, negate: true),
             PowerShellWasmBinaryOperator.Contains => Contains(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.NotContains => !Contains(left, right, caseSensitive: false),
             PowerShellWasmBinaryOperator.In => Contains(right, left, caseSensitive: false),
@@ -3359,8 +3629,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
             PowerShellWasmBinaryOperator.CaseSensitiveLessThanOrEqual => CompareValues(left, right, caseSensitive: true) <= 0,
             PowerShellWasmBinaryOperator.CaseSensitiveLike => WildcardMatch(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotLike => !WildcardMatch(left, right, caseSensitive: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveMatch => RegexMatch(left, right, caseSensitive: true),
-            PowerShellWasmBinaryOperator.CaseSensitiveNotMatch => !RegexMatch(left, right, caseSensitive: true),
+            PowerShellWasmBinaryOperator.CaseSensitiveMatch => MatchOperator(left, right, caseSensitive: true, negate: false),
+            PowerShellWasmBinaryOperator.CaseSensitiveNotMatch => MatchOperator(left, right, caseSensitive: true, negate: true),
             PowerShellWasmBinaryOperator.CaseSensitiveContains => Contains(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveNotContains => !Contains(left, right, caseSensitive: true),
             PowerShellWasmBinaryOperator.CaseSensitiveIn => Contains(right, left, caseSensitive: true),
@@ -3484,7 +3754,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             if (right is not System.Collections.IDictionary rightDictionary)
             {
-                throw new InvalidOperationException("A dictionary can only be added to another dictionary.");
+                throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                    "A hash table can only be added to another hash table.", "AddHashTableToNonHashTable");
             }
 
             // Native dictionary addition preserves an ordered left operand and rejects duplicate keys.
@@ -3497,7 +3768,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 {
                     if (result.Contains(entry.Key))
                     {
-                        throw new InvalidOperationException($"The key '{entry.Key}' already exists in the combined dictionary.");
+                        var existing = entry.Key is string key ? result.Keys.OfType<string>().First(
+                            name => name.Equals(key, StringComparison.OrdinalIgnoreCase)) : entry.Key;
+                        throw executionContext.CreateStatementError("System.ArgumentException",
+                            $"Item has already been added. Key in dictionary: '{existing}'  Key being added: '{entry.Key}'",
+                            "System.ArgumentException");
                     }
                     result.Add(entry.Key, entry.Value);
                 }
@@ -3509,7 +3784,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return NumericArithmetic(left, right, PowerShellWasmBinaryOperator.Add);
     }
 
-    private static object? Multiply(object? left, object? right)
+    private object? Multiply(object? left, object? right)
     {
         left = PowerShellWasmOutput.AsNull(left);
         right = PowerShellWasmOutput.AsNull(right);
@@ -3520,10 +3795,15 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
         if (left is string || IsOperatorCollection(left))
         {
-            var count = (int)ConvertNumericValue("int", right);
+            var countValue = right is string ? GetArithmeticOperand(right, 0) : right;
+            var repetitions = left is string ? (long)(int)CastPrimitive("int", countValue)! : (uint)CastPrimitive("uint", countValue)!;
+            if (repetitions > int.MaxValue && left is ICollection { Count: 0 }) repetitions = 0;
+            var count = checked((int)repetitions);
             if (count < 0)
             {
-                throw new InvalidOperationException("A repetition count cannot be negative.");
+                throw executionContext.CreateStatementError("System.ArgumentOutOfRangeException",
+                    $"times ('{count}') must be a non-negative value. (Parameter 'times'){Environment.NewLine}Actual value was {count}.",
+                    "System.ArgumentOutOfRangeException");
             }
 
             if (left is string text)
@@ -3565,9 +3845,15 @@ internal sealed partial class PowerShellWasmAstExecutor(
             };
         }
 
-        if (left is bool or char)
+        if (left is bool or char && right is not BigInteger)
         {
-            throw new InvalidOperationException("This value does not support multiplication.");
+            var rightType = right is null ? "$null" : PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(right);
+            if (right is string or IDictionary || IsOperatorCollection(right))
+                throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                    $"Method invocation failed because [{rightType}] does not contain a method named 'op_Multiply'.", "MethodNotFound");
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                $"The operation '[{PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(left)}] * [{rightType}]' is not defined.",
+                "NotADefinedOperationForType");
         }
 
         return NumericArithmetic(left, right, PowerShellWasmBinaryOperator.Multiply);
@@ -3605,6 +3891,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (value is sbyte or byte or short or ushort) return Convert.ToInt32(value, CultureInfo.InvariantCulture);
         if (value is char character) return (int)character;
         if (value is RegexOptions options) return (int)options;
+        if (value is PowerShellWasmActionPreference preference) return (int)preference;
         if (value is float single) return (double)single;
         if (value is int or uint or long or ulong or double or decimal or BigInteger) return value;
         if (value is string text)
@@ -3709,10 +3996,80 @@ internal sealed partial class PowerShellWasmAstExecutor(
     // Behavioral guidance: numeric rank, signed/unsigned fallback, and explicit BigInteger overloads.
     // https://github.com/PowerShell/PowerShell/blob/v7.6.1/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L2149-L2238
     // Browser-safe subset: built-in numeric values only, without user-defined overloads or reflection.
-    private static object NumericArithmetic(object? left, object? right, PowerShellWasmBinaryOperator op)
+    private object NumericArithmetic(object? left, object? right, PowerShellWasmBinaryOperator op)
     {
-        var lhs = ToArithmeticNumber(left);
-        var rhs = ToArithmeticNumber(right);
+        var lhs = GetArithmeticOperand(left, right);
+        var rhs = GetArithmeticOperand(right, left, op);
+        var overloaded = lhs is BigInteger || rhs is BigInteger;
+        const string decimalOverflow = "Value was either too large or too small for a Decimal.";
+        if (lhs is decimal && rhs is double or BigInteger || lhs is double && rhs is decimal)
+        {
+            try { lhs = ToNumericDecimal(lhs); rhs = ToNumericDecimal(rhs); }
+            catch (OverflowException)
+            {
+                if (overloaded) throw InvalidArithmeticArgument(op, 1, rhs, "System.Decimal", decimalOverflow);
+                throw executionContext.CreateStatementError("System.OverflowException", decimalOverflow, "System.OverflowException");
+            }
+        }
+        if (overloaded && (TryGetNonfiniteNumber(lhs, out var number) || TryGetNonfiniteNumber(rhs, out number)))
+        {
+            var index = lhs is double ? 0 : 1;
+            throw InvalidArithmeticArgument(op, index, number, "System.Numerics.BigInteger", BigIntegerNonfiniteReason(number));
+        }
+        try { return CalculateNumericResult(lhs, rhs, op); }
+        catch (DivideByZeroException)
+        {
+            // NumericOps wraps built-in division and remainder; BigInteger uses the overloaded CLR operators.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/NumericOps.cs#L49-L93
+            // The browser's trimmed BCL can return a resource key as the default exception message.
+            throw ArithmeticFailure(new DivideByZeroException("Attempted to divide by zero."), overloaded, op);
+        }
+        catch (OverflowException) when (lhs is decimal || rhs is decimal)
+        {
+            throw ArithmeticFailure(new OverflowException(decimalOverflow), overloaded, op);
+        }
+    }
+
+    private Exception ArithmeticFailure(ArithmeticException inner, bool overloaded, PowerShellWasmBinaryOperator op) =>
+        overloaded ? executionContext.CreateStatementError(PowerShellWasmExceptionTypes.MethodInvocation,
+            $"Exception calling \"{ArithmeticOperatorMethod(op)}\" with \"2\" argument(s): \"{inner.Message}\"",
+            "DotNetMethodException", inner, inner.GetType().FullName)
+        : executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime, inner.Message,
+            "RuntimeException", inner, inner.GetType().FullName);
+
+    private object GetArithmeticOperand(object? value, object? other, PowerShellWasmBinaryOperator? rightOperandOf = null)
+    {
+        try { return ToArithmeticNumber(value); }
+        catch (Exception error) when (value is string && error is FormatException or InvalidOperationException or OverflowException)
+        {
+            var type = other is not null && IsNumericValue(other) && other is not BigInteger
+                ? PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(other)! : "System.Int32";
+            if (other is BigInteger && rightOperandOf is { } op)
+                throw InvalidArithmeticArgument(op, 1, value, "System.Numerics.BigInteger", "The value could not be parsed.");
+            var (id, message) = PrimitiveCastDiagnostic(value, type, error);
+            throw CastError(id, message);
+        }
+    }
+
+    private Exception InvalidArithmeticArgument(PowerShellWasmBinaryOperator op, int index, object value, string target, string reason)
+    {
+        var text = ConversionDisplayText(value);
+        var detail = $"Cannot convert value \"{text}\" to type \"{target}\". Error: \"{reason}\"";
+        return executionContext.CreateStatementError("System.Management.Automation.MethodException",
+            $"Cannot convert argument \"{index}\", with value: \"{text}\", for \"{ArithmeticOperatorMethod(op)}\" to type \"{target}\": \"{detail}\"",
+            "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(detail), PowerShellWasmExceptionTypes.InvalidCast);
+    }
+
+    private static string ArithmeticOperatorMethod(PowerShellWasmBinaryOperator op) => op switch
+    {
+        PowerShellWasmBinaryOperator.Add => "op_Addition", PowerShellWasmBinaryOperator.Subtract => "op_Subtraction",
+        PowerShellWasmBinaryOperator.Multiply => "op_Multiply", PowerShellWasmBinaryOperator.Divide => "op_Division",
+        PowerShellWasmBinaryOperator.Remainder => "op_Modulus",
+        _ => throw new InvalidOperationException($"Operator '{op}' is not numeric arithmetic.")
+    };
+
+    private static object CalculateNumericResult(object lhs, object rhs, PowerShellWasmBinaryOperator op)
+    {
         // Decimal's left-side overload takes precedence over BigInteger; other numeric left operands use BigInteger.
         if (lhs is BigInteger || rhs is BigInteger && lhs is not decimal)
         {
@@ -3747,7 +4104,13 @@ internal sealed partial class PowerShellWasmAstExecutor(
         {
             // UInt64 with a negative signed operand requires Decimal; UInt32 with one requires Int64.
             if ((lhs is ulong || rhs is ulong) && (IsNegativeSigned(lhs) || IsNegativeSigned(rhs)))
-                return NumericArithmetic(ToNumericDecimal(lhs), ToNumericDecimal(rhs), op);
+            {
+                try { return CalculateNumericResult(ToNumericDecimal(lhs), ToNumericDecimal(rhs), op); }
+                catch (OverflowException) when (op == PowerShellWasmBinaryOperator.Multiply)
+                {
+                    return (double)(ToBigInteger(lhs) * ToBigInteger(rhs));
+                }
+            }
             var kind = lhs is ulong || rhs is ulong ? "ulong"
                 : lhs is long || rhs is long ? "long"
                 : lhs is uint || rhs is uint ? IsNegativeSigned(lhs) || IsNegativeSigned(rhs) ? "long" : "uint"
@@ -3989,10 +4352,46 @@ internal sealed partial class PowerShellWasmAstExecutor(
         }
     }
 
-    private static string Format(object? left, object? right)
+    // StringOps.FormatOperator spreads object[] only, and attaches the format string to its FormatError record.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/StringOps.cs#L65-L82
+    private string Format(object? left, object? right)
     {
-        var args = Enumerate(right).ToArray();
-        return string.Format(CultureInfo.InvariantCulture, ToInvariantString(left), args);
+        var format = ToExpandableString(PowerShellWasmOutput.AsNull(left));
+        var args = right as object?[] ?? [PowerShellWasmOutput.AsNull(right)];
+        try { return string.Format(CultureInfo.InvariantCulture, format, args); }
+        catch (FormatException error)
+        {
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                $"Error formatting a string: {FormatErrorMessage(error.Message)}.", "FormatError", targetObject: format);
+        }
+    }
+
+    // When resource strings are trimmed, ThrowHelper reports the composite format key, offset, and reason.
+    // https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Private.CoreLib/src/System/ThrowHelper.cs
+    private static string FormatErrorMessage(string message)
+    {
+        var fields = message.Split(", ", 3, StringSplitOptions.None);
+        if (fields is ["Format_InvalidStringWithOffsetAndReason", var offset, var reason])
+        {
+            var detail = reason switch
+            {
+                "Format_UnclosedFormatItem" => "Format item ends prematurely.",
+                "Format_ExpectedAsciiDigit" => "Expected an ASCII digit.",
+                "Format_UnexpectedClosingBrace" => "Unexpected closing brace without a corresponding opening brace.",
+                _ => reason
+            };
+            return $"Input string was not in a correct format. Failure to parse near offset {offset}. {detail}";
+        }
+        return fields[0] switch
+        {
+            "Format_IndexOutOfRange" => "Index (zero based) must be greater than or equal to zero and less than the size of the argument list.",
+            "Format_InvalidString" => "Input string was not in a correct format.",
+            "Argument_BadFormatSpecifier" => "Format specifier was invalid.",
+            "Format_BadFormatSpecifier" when fields.Length > 1 => $"Format specifier '{fields[1]}' was invalid.",
+            "Format_InvalidEnumFormatSpecification" => "Format string can be only \"G\", \"g\", \"X\", \"x\", \"F\", \"f\", \"D\" or \"d\".",
+            "Format_InvalidGuidFormatSpecification" => "Format string can be only \"D\", \"d\", \"N\", \"n\", \"P\", \"p\", \"B\", \"b\", \"X\" or \"x\".",
+            _ => message
+        };
     }
 
     // Join uses IEnumerable, not IEnumerator; a plain iterator is stringified with $OFS and consumed as one operand.
@@ -4075,16 +4474,21 @@ internal sealed partial class PowerShellWasmAstExecutor(
             try { return character.CompareTo(ToCharacter(right)); }
             catch (Exception error) when (error is InvalidOperationException or OverflowException or InvalidCastException)
             {
-                bool hasConverter = right is IConvertible or BigInteger;
-                throw executionContext.CreateRuntimeException(
-                    $"Could not compare \"{character}\" to \"{ToExpandableString(right)}\". {error.Message}",
-                    "ComparisonFailure", hasConverter ? error : null, hasConverter ? PowerShellWasmExceptionTypes.InvalidCast : null);
+                var (_, detail) = PrimitiveCastDiagnostic(right, "System.Char", error);
+                throw ComparisonFailure(character, right, detail, right is IConvertible or BigInteger);
             }
         }
 
         if (IsComparisonNumber(left))
         {
-            return CompareNumbers(left, ToArithmeticNumber(right));
+            try { return CompareNumbers(left, ToArithmeticNumber(right)); }
+            catch (Exception error) when (error is FormatException or OverflowException or InvalidCastException or InvalidOperationException)
+            {
+                var target = PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(left)!;
+                var (id, detail) = PrimitiveCastDiagnostic(right, target, error);
+                if (right is string && left is not BigInteger) throw CastError(id, detail);
+                throw ComparisonFailure(left, right, detail, right is IConvertible or BigInteger);
+            }
         }
 
         var supportedType = left switch
@@ -4098,7 +4502,15 @@ internal sealed partial class PowerShellWasmAstExecutor(
         };
         if (supportedType is not null && left is IComparable comparable)
         {
-            return comparable.CompareTo(CastValue(supportedType, right));
+            try
+            {
+                var operand = left is DateTime or DateTimeOffset or TimeSpan ? CastTemporal(supportedType, right) : CastValue(supportedType, right);
+                return comparable.CompareTo(operand);
+            }
+            catch (InvalidOperationException error) when (left is DateTime or DateTimeOffset or TimeSpan or RegexOptions)
+            {
+                throw ComparisonFailure(left, right, error.Message, right is IConvertible);
+            }
         }
 
         if (left.Equals(right)) return 0;
@@ -4107,13 +4519,25 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
     internal static bool IsComparisonNumber(object? value) => IsNumericValue(value);
 
+    private Exception ComparisonFailure(object left, object right, string detail, bool hasConverter) =>
+        executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+            $"Could not compare \"{ToExpandableString(left)}\" to \"{ToExpandableString(right)}\". Error: \"{detail}\"",
+            "ComparisonFailure", hasConverter ? new InvalidCastException(detail) : null, hasConverter ? PowerShellWasmExceptionTypes.InvalidCast : null);
+
     internal static double CompareNumbers(object left, object right)
     {
         // BigInteger comparison converts its right operand, so reversing decimal/floating operands can change the result.
         if (left is BigInteger big) return big.CompareTo(ToBigInteger(right));
         if (left is decimal || right is decimal)
         {
-            return ToNumericDecimal(left).CompareTo(ToNumericDecimal(right));
+            try { return ToNumericDecimal(left).CompareTo(ToNumericDecimal(right)); }
+            catch (OverflowException) when (left is float or double || right is float or double)
+            {
+                // Decimal-to-real comparisons fall back to Double when the real operand is outside Decimal's range.
+                var lhs = ToNumericDouble(left);
+                var rhs = ToNumericDouble(right);
+                return double.IsNaN(lhs) || double.IsNaN(rhs) ? double.NaN : lhs.CompareTo(rhs);
+            }
         }
 
         if (left is float or double || right is float or double)
@@ -4138,16 +4562,43 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return ToBoolean(value);
     }
 
-    private static bool WildcardMatch(object? left, object? right, bool caseSensitive) =>
-        PowerShellWasmWildcardPattern.IsMatch(ToInvariantString(left), ToInvariantString(right), caseSensitive);
-
-    private static bool RegexIsMatch(object? left, object? right, bool caseSensitive) =>
-        right is Regex pattern ? pattern.IsMatch(ToInvariantString(left))
-            : Regex.IsMatch(ToInvariantString(left), ToInvariantString(right), RegexOptionsFor(caseSensitive));
-
-    private bool RegexMatch(object? left, object? right, bool caseSensitive)
+    private bool WildcardMatch(object? left, object? right, bool caseSensitive)
     {
-        var regex = right as Regex ?? new Regex(ToInvariantString(right), RegexOptionsFor(caseSensitive));
+        try { return PowerShellWasmWildcardPattern.IsMatch(ToInvariantString(left), ToInvariantString(right), caseSensitive); }
+        catch (PowerShellWasmWildcardPattern.InvalidPatternException error)
+        {
+            throw executionContext.CreateStatementError("System.Management.Automation.WildcardPatternException",
+                error.Message, "RuntimeException");
+        }
+    }
+
+    // ParserOps.MatchOperator constructs the regex before enumerating input; only scalar matches set $Matches.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/parserutils.cs#L1174-L1235
+    private object MatchOperator(object? left, object? right, bool caseSensitive, bool negate)
+    {
+        var regex = right as Regex ?? CompileOperatorRegex(ToInvariantString(right), RegexOptionsFor(caseSensitive));
+        return TryEnumerateCollectionOperatorOperand(left, out var items)
+            ? items.Where(item => regex.IsMatch(ToInvariantString(item)) != negate).ToArray()
+            : RegexMatch(left, regex) != negate;
+    }
+
+    private Regex CompileOperatorRegex(string pattern, RegexOptions options, bool wrapParseError = false)
+    {
+        try { return new Regex(pattern, options); }
+        catch (RegexParseException error)
+        {
+            var detail = PowerShellWasmRegexDiagnostics.ParseMessage(pattern, error);
+            var type = typeof(RegexParseException).FullName!;
+            // Switch -Regex and -replace report InvalidRegularExpression with the pattern as TargetObject.
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                wrapParseError ? $"The regular expression pattern {pattern} is not valid." : detail,
+                wrapParseError ? "InvalidRegularExpression" : type, new ArgumentException(detail), type,
+                targetObject: wrapParseError ? pattern : null, exposeInner: !wrapParseError);
+        }
+    }
+
+    private bool RegexMatch(object? left, Regex regex)
+    {
         var match = regex.Match(ToInvariantString(left));
         if (match.Success)
         {
@@ -4177,21 +4628,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (right is IList operands)
         {
             if (operands.Count > 2)
-                throw executionContext.CreateRuntimeException($"The -replace operator allows only two elements to follow it, not {operands.Count}.", "BadReplaceArgument");
+                throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                    $"The {(caseSensitive ? "-creplace" : "-replace")} operator allows only two elements to follow it, not {operands.Count}.", "BadReplaceArgument");
             pattern = operands.Count > 0 ? operands[0] : string.Empty;
             if (operands.Count == 2) replacement = operands[1];
         }
 
-        var regex = pattern as Regex;
-        if (regex is null)
-        {
-            var patternText = ToExpandableString(pattern);
-            try { regex = new Regex(patternText, caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase); }
-            catch (ArgumentException)
-            {
-                throw executionContext.CreateRuntimeException($"The regular expression pattern {patternText} is not valid.", "InvalidRegularExpression");
-            }
-        }
+        var regex = pattern as Regex ?? CompileOperatorRegex(ToExpandableString(pattern),
+            caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase, wrapParseError: true);
         var callback = replacement as PowerShellWasmScriptBlock;
         var template = callback is null ? ToExpandableString(replacement) : string.Empty;
 
@@ -4234,8 +4678,14 @@ internal sealed partial class PowerShellWasmAstExecutor(
     private async ValueTask<object> SplitAsync(object? left, object? right, bool ignoreCase, CancellationToken cancellationToken)
     {
         var args = EnumerateOperatorOperand(right).ToArray();
-        if (args.Length == 0) throw new InvalidOperationException("The -split operator requires a delimiter.");
-        var count = args.Length > 1 ? (int)CastValue("int", args[1])! : 0;
+        if (args.Length == 0) throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+            $"The argument to operator '-split' is not valid: {ToInvariantString(right)}.", "BadOperatorArgument");
+        var count = 0;
+        if (args.Length > 1)
+        {
+            try { count = (int)CastPrimitive("int", args[1])!; }
+            catch (InvalidOperationException error) { throw CastError("RuntimeException", error.Message); }
+        }
         var rawOptions = args.Length > 2 ? PowerShellWasmOutput.AsNull(args[2]) : null;
         var options = rawOptions is null or "" ? default : ParseSplitOptions(rawOptions);
         var content = EnumerateOperatorOperand(left).Select(ToExpandableString);
@@ -4243,7 +4693,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (args[0] is PowerShellWasmScriptBlock predicate)
         {
             if (rawOptions is not (null or ""))
-                throw new InvalidOperationException("Split options cannot be used with a script block delimiter.");
+                throw executionContext.CreateStatementError("System.Management.Automation.ParseException",
+                    "Options are not allowed on the -split operator with a predicate.", "InvalidSplitOptionWithPredicate");
             if (count is 1 or -1) return content.ToList();
             var segments = new List<string>();
             foreach (var item in content)
@@ -4257,7 +4708,8 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (options.HasFlag(SplitOptions.SimpleMatch))
         {
             if ((options & ~(SplitOptions.SimpleMatch | SplitOptions.IgnoreCase)) != 0)
-                throw new InvalidOperationException("SimpleMatch can only be combined with IgnoreCase.");
+                throw executionContext.CreateStatementError("System.Management.Automation.ParseException",
+                    "The combination of options with the -split operator is not valid.", "InvalidSplitOptionCombination");
             pattern = Regex.Escape(pattern);
         }
         var regexOptions = count < 0 ? RegexOptions.RightToLeft : RegexOptions.None;
@@ -4267,7 +4719,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         if (options.HasFlag(SplitOptions.Singleline)) regexOptions |= RegexOptions.Singleline;
         if (options.HasFlag(SplitOptions.IgnoreCase)) regexOptions |= RegexOptions.IgnoreCase;
         if (options.HasFlag(SplitOptions.ExplicitCapture)) regexOptions |= RegexOptions.ExplicitCapture;
-        var regex = new Regex(pattern, regexOptions);
+        var regex = CompileOperatorRegex(pattern, regexOptions);
         return content.SelectMany(item => regex.Split(item, count < 0 ? unchecked(-count) : count)).ToArray();
     }
 
@@ -4278,7 +4730,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         Multiline = 16, Singleline = 32, IgnoreCase = 64, ExplicitCapture = 128
     }
 
-    private static SplitOptions ParseSplitOptions(object value)
+    private SplitOptions ParseSplitOptions(object value)
     {
         var text = IsOperatorCollection(value) ? string.Join(",", EnumerateOperatorOperand(value).Select(ToInvariantString))
             : ToInvariantString(value);
@@ -4288,7 +4740,17 @@ internal sealed partial class PowerShellWasmAstExecutor(
         var names = Enum.GetNames<SplitOptions>().Where(name => text.Length != 0 &&
             name.StartsWith(text, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (names.Length == 1) return Enum.Parse<SplitOptions>(names[0]);
-        throw new InvalidOperationException($"Invalid split options '{text}'.");
+        const string type = "System.Management.Automation.SplitOptions";
+        var allNames = Enum.GetNames<SplitOptions>();
+        if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            throw CastError("RuntimeException", $"Cannot convert value \"{text}\" to type \"{type}\" due to enumeration values that are not valid. " +
+                $"Specify one of the following enumeration values and try again. The possible enumeration values are \"{string.Join(",", allNames)}\".");
+        var reason = names.Length > 1
+            ? $"The identifier name {text} cannot be processed because it is either too similar or identical to the following enumerator names: " +
+                $"{string.Join(", ", names)}. Use a more specific identifier name."
+            : $"Unable to match the identifier name {text} to a valid enumerator name. Specify one of the following enumerator names and try again:" +
+                Environment.NewLine + string.Join(", ", allNames);
+        throw CastError("RuntimeException", ConversionMessage(text, type, reason));
     }
 
     private static async ValueTask SplitWithPredicateAsync(List<string> result, string item,
@@ -4429,32 +4891,52 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return false;
     }
 
-    private static void SetMemberValue(object? target, string memberName, object? value)
-    {
-        if (TrySetDictionaryValue(target, memberName, value))
-        {
-            return;
-        }
-
-        throw new InvalidOperationException(
-            $"Member '{memberName}' cannot be assigned in this browser-safe runtime.");
-    }
-
-    private static void SetIndexValue(object? target, object? index, object? value, bool keyOnly = false, bool multipleIndexes = false)
+    private void SetMemberValue(object? target, string memberName, object? value)
     {
         target = PowerShellWasmOutput.AsNull(target);
-        index = PowerShellWasmOutput.AsNull(index);
-        if (target is null) throw new InvalidOperationException("Cannot index into a null array.");
-        if (index is null) throw new InvalidOperationException("Index operation failed; the array index evaluated to null.");
-        if (multipleIndexes) throw new InvalidOperationException("Index assignment requires exactly one index value.");
-        if (target is PowerShellWasmCustomObject)
-            throw new InvalidOperationException("A custom object does not have an indexer; assign its named properties instead.");
+        if (target is PowerShellWasmCustomObject custom && !custom.ContainsKey(memberName))
+        {
+            var message = MissingPropertyMessage(memberName);
+            throw executionContext.CreateStatementError("System.Management.Automation.SetValueInvocationException",
+                $"Exception setting \"{memberName}\": \"{message}\"", "ExceptionWhenSetting",
+                PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.Runtime, message), PowerShellWasmExceptionTypes.Runtime);
+        }
+        if (TrySetDictionaryValue(target, memberName, value)) return;
+        if (target is null || IsNumericValue(target) || target is string or bool or char)
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime, MissingPropertyMessage(memberName),
+                target is null ? "PropertyNotFound" : "PropertyAssignmentException");
+        throw new InvalidOperationException(
+            $"Member '{memberName}' cannot be assigned in this browser-safe runtime.");
+
+        static string MissingPropertyMessage(string name) =>
+            $"The property '{name}' cannot be found on this object. Verify that the property exists and can be set.";
+    }
+
+    // PSSetIndexBinder selects a single indexer for writes. Arrays have a dedicated diagnostic for comma slices.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L4799-L4840
+    private void SetIndexValue(object? receiver, object? key, object? value, bool keyOnly = false, bool multipleIndexes = false)
+    {
+        var (target, index) = IndexOperands(receiver, key);
+        if (multipleIndexes && target is Array)
+        {
+            // ArrayOps.IndexStringMessage uses a comma separator and keeps the first 20 characters of a long slice.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/ArrayOps.cs#L241-L248
+            var description = string.Join(",", Enumerate(index).Select(ToInvariantString));
+            if (description.Length > 20) description = description[..20] + " ...";
+            throw executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+                $"Array assignment to [{description}] failed because assignment to slices is not supported.", "ArraySliceAssignmentFailed");
+        }
+        if (multipleIndexes || target is PowerShellWasmCustomObject) throw CannotSetIndex(target);
         if (target is IDictionary dictionary)
         {
-            index = PowerShellWasmOutput.AsNull(index);
-            if (index is null) throw new InvalidOperationException("The dictionary index cannot be null.");
             if (target is IDictionary<string, object?>) index = ToInvariantString(index);
-            if (!keyOnly && dictionary is OrderedDictionary ordered && index is int position) ordered[position] = value;
+            if (!keyOnly && dictionary is OrderedDictionary ordered && index is int position)
+            {
+                if (position < 0 || position >= ordered.Count)
+                    throw executionContext.CreateStatementError("System.ArgumentOutOfRangeException",
+                        "Specified argument was out of the range of valid values. (Parameter 'index')", "System.ArgumentOutOfRangeException");
+                ordered[position] = value;
+            }
             else dictionary[index] = value;
             return;
         }
@@ -4465,29 +4947,46 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
         if (target is System.Collections.IList list)
         {
-            if (!CanConvertIndex(index)) throw new InvalidOperationException("The index cannot be converted to System.Int32.");
-            var itemIndex = (int)ConvertNumericValue("int", index);
+            if (!CanConvertIndex(index)) throw list is Array ? IndexConversionError(index) : CannotSetIndex(target);
+            var itemIndex = (int)CastPrimitive("int", index)!;
             if (itemIndex < 0)
             {
                 itemIndex = list.Count + itemIndex;
             }
 
+            var assignedValue = CoerceListItemValue(list, value, CastIndexElement);
             if (itemIndex < 0 || itemIndex >= list.Count)
             {
-                throw new InvalidOperationException($"Index {index} is outside the target collection.");
+                var (type, message) = list is Array
+                    ? ("System.IndexOutOfRangeException", "Index was outside the bounds of the array.")
+                    : ("System.ArgumentOutOfRangeException",
+                        "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')");
+                throw executionContext.CreateStatementError(type, message, type);
             }
 
-            list[itemIndex] = CoerceListItemValue(list, value);
+            list[itemIndex] = assignedValue;
             return;
         }
 
-        throw new InvalidOperationException("Index assignment is supported only for dictionaries, arrays, and lists.");
+        throw CannotSetIndex(target);
+    }
+
+    private Exception CannotSetIndex(object target)
+    {
+        var type = target is PowerShellWasmCustomObject ? "System.Management.Automation.PSObject"
+            : target.GetType().IsGenericType ? target.GetType().ToString() : PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(target);
+        return executionContext.CreateStatementError(PowerShellWasmExceptionTypes.Runtime,
+            $"Unable to index into an object of type \"{type}\".", "CannotIndex");
     }
 
     // Behavioral reference: PSSetIndexBinder.SetIndexArray converts to the collection's element type before assignment.
-    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L4343-L4354
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L4828-L4840
     // Browser-safe adaptation: use only supported array/list types; object collections retain heterogeneous values.
-    private static object? CoerceListItemValue(System.Collections.IList list, object? value)
+    private object? CastIndexElement(string type, object? value) =>
+        type is "datetime" or "datetimeoffset" or "timespan" or "System.Management.Automation.WhereOperatorSelectionMode"
+            ? CastValue(type, value) : CastPrimitive(type, value);
+
+    private static object? CoerceListItemValue(System.Collections.IList list, object? value, Func<string, object?, object?>? convert = null)
     {
         var elementType = list switch
         {
@@ -4514,7 +5013,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             _ => null
         };
 
-        return elementType is null ? value : CastValue(elementType, value);
+        return elementType is null ? value : (convert ?? CastValue)(elementType, value);
     }
 
     private static bool TrySetDictionaryValue(object? target, string key, object? value)
@@ -4702,7 +5201,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         executionContext.AssignVariable(variableName, IncrementNumber(value, delta));
     }
 
-    private static object IncrementNumber(object? value, int delta)
+    private object IncrementNumber(object? value, int delta)
     {
         value = PowerShellWasmOutput.AsNull(value);
         // Behavioral guidance: PSUnaryOperationBinder permits numeric values/null, not numeric strings or bools.

@@ -15,7 +15,7 @@ internal static class PowerShellWasmExceptionTypes
     internal const string SessionStateUnauthorized = "System.Management.Automation.SessionStateUnauthorizedAccessException";
     internal const string WriteError = "Microsoft.PowerShell.Commands.WriteErrorException";
 
-    private sealed record Classification(string Wrapper, string? Inner, bool InnerAfterWrapper = false, bool ExplicitInner = false);
+    private sealed record Classification(string Wrapper, string? Inner, bool InnerAfterWrapper = false, bool ExposeInner = false);
     private sealed record DescriptorType(string FullName);
     private static readonly ConditionalWeakTable<Exception, Classification> Classifications = new();
     private static readonly ConditionalWeakTable<object, DescriptorType> DescriptorTypes = new();
@@ -38,9 +38,13 @@ internal static class PowerShellWasmExceptionTypes
         ["System.Text.RegularExpressions.RegexParseException"] = "System.ArgumentException",
         [Runtime] = "System.SystemException", [InvalidCast] = "System.InvalidCastException",
         ["System.Management.Automation.ExtendedTypeSystemException"] = Runtime,
+        ["System.Management.Automation.SetValueException"] = "System.Management.Automation.ExtendedTypeSystemException",
+        ["System.Management.Automation.SetValueInvocationException"] = "System.Management.Automation.SetValueException",
         ["System.Management.Automation.MethodException"] = "System.Management.Automation.ExtendedTypeSystemException",
         [MethodInvocation] = "System.Management.Automation.MethodException", [CommandNotFound] = Runtime,
         [PreferenceStop] = Runtime, [WriteError] = "System.SystemException",
+        ["System.Management.Automation.ParseException"] = Runtime,
+        ["System.Management.Automation.WildcardPatternException"] = Runtime,
         ["System.Management.Automation.SessionStateException"] = Runtime,
         [SessionStateUnauthorized] = "System.Management.Automation.SessionStateException",
         ["System.Management.Automation.ParameterBindingException"] = Runtime,
@@ -117,10 +121,11 @@ internal static class PowerShellWasmExceptionTypes
     private static bool IsInterface(string name) => name is "System.Collections.IDictionary" or "System.Collections.IEnumerable"
         or "System.Collections.IEnumerator" or "System.IComparable" or "System.IConvertible" or "System.Runtime.Serialization.ISerializable";
 
-    internal static InvalidOperationException Create(string typeName, string message, Exception? inner = null, string? innerType = null)
+    internal static InvalidOperationException Create(string typeName, string message, Exception? inner = null,
+        string? innerType = null, bool exposeInner = false)
     {
         var error = new InvalidOperationException(message, inner);
-        Classifications.Add(error, new(typeName, innerType));
+        Classifications.Add(error, new(typeName, innerType, ExposeInner: exposeInner));
         return error;
     }
 
@@ -145,15 +150,15 @@ internal static class PowerShellWasmExceptionTypes
     internal static void CopyClassification(Exception source, Exception target) => Classifications.Add(target, Describe(source));
 
     internal static void ClassifyExplicitThrow(Exception error, string exceptionType) =>
-        Classifications.Add(error, new(Runtime, exceptionType, ExplicitInner: true));
+        Classifications.Add(error, new(Runtime, exceptionType, ExposeInner: true));
 
     internal static string DisplayType(Exception error)
     {
         var info = Describe(error);
-        return info.ExplicitInner ? info.Inner! : info.Wrapper;
+        return info.ExposeInner ? info.Inner! : info.Wrapper;
     }
 
-    internal static bool ReplacesCatchDescriptor(Exception error) => Describe(error) is { Inner: not null, InnerAfterWrapper: false, ExplicitInner: false };
+    internal static bool ReplacesCatchDescriptor(Exception error) => Describe(error) is { Inner: not null, InnerAfterWrapper: false, ExposeInner: false };
 
     internal static void RegisterDescriptor(object descriptor, string typeName) => DescriptorTypes.Add(descriptor, new(typeName));
 

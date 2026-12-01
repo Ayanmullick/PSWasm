@@ -356,12 +356,15 @@ public sealed class PowerShellWasmExecutionContext
         });
     }
 
-    private static void AssertWritableVariable(string name)
+    private void AssertWritableVariable(string name)
     {
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/QuestionMarkVariable.cs#L17-L39
-        if (name == "?") throw new InvalidOperationException("Cannot overwrite variable ? because it is read-only.");
-        if (name.Equals("true", StringComparison.OrdinalIgnoreCase) || name.Equals("false", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException($"Cannot overwrite variable {name} because it is read-only or constant.");
+        if (name == "?" || name.Equals("true", StringComparison.OrdinalIgnoreCase) || name.Equals("false", StringComparison.OrdinalIgnoreCase))
+        {
+            var canonical = name.ToLowerInvariant();
+            throw CreateStatementError(PowerShellWasmExceptionTypes.SessionStateUnauthorized,
+                $"Cannot overwrite variable {canonical} because it is read-only or constant.", "VariableNotWritable", targetObject: canonical);
+        }
     }
 
     // FunctionLookupPath recognizes one scope prefix; other colon-containing names remain literal.
@@ -579,10 +582,10 @@ public sealed class PowerShellWasmExecutionContext
         ThrowForStoppingPreference(preference, GetStreamPreferenceName(streamName), value);
     }
 
-    internal ValueTask WritePipelineBindingErrorAsync(string id, string type, string message, object? input, CancellationToken token) =>
-        WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input), token);
+    internal ValueTask WritePipelineBindingErrorAsync(string id, string type, string message, object? input, CancellationToken token,
+        bool scriptParameter = false) => WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input, scriptParameter), token);
 
-    private sealed record PipelineBindingError(string Id, string Type, string Message, object? Input)
+    private sealed record PipelineBindingError(string Id, string Type, string Message, object? Input, bool ScriptParameter)
     {
         public override string ToString() => Message;
     }
@@ -678,6 +681,21 @@ public sealed class PowerShellWasmExecutionContext
         GetPreferenceValue("OFS", " ");
 
     private const string StatementErrorDataKey = "PSWasm.StatementError";
+
+    // CheckActionPreference sets error history and $? before applying the preference at the statement boundary.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L1704-L1799
+    internal InvalidOperationException CreateStatementError(string typeName, string message, string errorId,
+        Exception? inner = null, string? innerType = null, object? targetObject = null, bool exposeInner = false)
+    {
+        var error = PowerShellWasmExceptionTypes.Create(typeName, message, inner, innerType, exposeInner);
+        var displayedType = PowerShellWasmExceptionTypes.DisplayType(error);
+        var shortName = displayedType[(displayedType.LastIndexOf('.') + 1)..];
+        var throwId = PowerShellWasmExceptionTypes.IsAssignableFrom(PowerShellWasmExceptionTypes.Runtime, displayedType) ? errorId : message;
+        var record = CreateErrorRecord(error, shortName, errorId, throwId);
+        if (targetObject is not null) record["TargetObject"] = targetObject;
+        error.Data[StatementErrorDataKey] = true;
+        return error;
+    }
 
     internal async ValueTask<bool> TryReportStatementErrorAsync(Exception error, bool inTry, CancellationToken token)
     {
@@ -901,15 +919,15 @@ public sealed class PowerShellWasmExecutionContext
             : "System.Management.Automation." + binding.Type, message);
         var record = CreateErrorRecord(error, binding?.Type ?? "WriteErrorException", binding?.Id ?? "PSWasm.WriteError", message);
         if (binding is not null) record["TargetObject"] = binding.Input;
-        PushErrorRecord(record, null);
+        PushErrorRecord(record, null, binding?.ScriptParameter == true);
         return record;
     }
 
-    private void PushErrorRecord(Dictionary<string, object?> record, string? stackTrace)
+    private void PushErrorRecord(Dictionary<string, object?> record, string? stackTrace, bool skipCurrentObserver = false)
     {
         _errors.Insert(0, record);
         SetVariable("StackTrace", stackTrace);
-        NotifyDiagnostic("Error", record);
+        NotifyDiagnostic("Error", record, skipCurrentObserver);
     }
 
     // Behavioral guidance: ErrorRecord.Exception.Message in PowerShell's ErrorPackage.cs.
@@ -1006,9 +1024,11 @@ public sealed class PowerShellWasmExecutionContext
         return new ActionScope(() => _diagnosticObserver = previous);
     }
 
-    private void NotifyDiagnostic(string stream, object? value)
+    private void NotifyDiagnostic(string stream, object? value, bool skipCurrentObserver = false)
     {
-        for (var observer = _diagnosticObserver; observer is not null; observer = observer.Parent) observer.Observe(stream, value);
+        // Script parameter binding reports a rejected input record to the caller before entering process.
+        for (var observer = skipCurrentObserver ? _diagnosticObserver?.Parent : _diagnosticObserver; observer is not null; observer = observer.Parent)
+            observer.Observe(stream, value);
     }
 
     internal void SetVariable(Activation activation, string name, object? value)

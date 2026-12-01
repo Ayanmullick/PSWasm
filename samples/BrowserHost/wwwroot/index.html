@@ -422,6 +422,16 @@ try { Write-Error 'caught status example' -ErrorAction Stop }
 catch { "Caught: $($_.Exception.Message)" }
 "After recovery: $?"
 "Literal automatic variable: `$?"
+function Read-Page {
+    [CmdletBinding(DefaultParameterSetName='ByNumber')]
+    param([Parameter(Mandatory, ParameterSetName='ByNumber')][int]$Number,
+          [Parameter(Mandatory, ParameterSetName='ByTitle')][string]$Title)
+    if ($PSCmdlet.ParameterSetName -eq 'ByTitle') { "Page title: $Title" } else { "Page number: $Number" }
+}
+Read-Page -Title 'Contents'
+$PageInput = @{ Number = 'draft' }
+try { Read-Page @PageInput }
+catch { "Invalid page input ($($_.FullyQualifiedErrorId))" }
   </script>
           </article>
           <article class="example">

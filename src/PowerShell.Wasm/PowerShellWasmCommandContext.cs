@@ -18,6 +18,7 @@ public sealed class PowerShellWasmCommandContext
 
     public PowerShellWasmExecutionContext ExecutionContext { get; }
     public IReadOnlyDictionary<string, object?> Parameters { get; }
+    internal IEnumerable<KeyValuePair<string, object?>>? NamedArguments { get; init; }
     public IReadOnlyList<object?> Arguments { get; }
     public IReadOnlyList<object?> PipelineInput { get; }
 

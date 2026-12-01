@@ -501,14 +501,6 @@ function Read-Entry {
         Console.WriteLine($"Pipeline function scenarios: {cases.Length - failures.Count}/{cases.Length} passed.");
         if (failures.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, failures));
 
-        // Distinct named parameter sets are outside the browser runtime's pipeline binding subset.
-        await VerifyParseRejectionAsync(new PowerShellWasmRuntime(), """
-$Guard='changed'
-function Read-Set {
-    param([Parameter(ParameterSetName='A',ValueFromPipeline)]$a, [Parameter(ParameterSetName='B')]$b)
-    process {$a}
-}
-""", "multiple named parameter sets");
     }
 
     private static async ValueTask VerifyParseRejectionAsync(PowerShellWasmRuntime runtime, string script, string? expectedMessage = null)

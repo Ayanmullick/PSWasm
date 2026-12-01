@@ -16,6 +16,29 @@ function Send-Channels {
         // Each expected stream and text field was observed in native PowerShell 7.6.10, in emission order.
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
         {
+            ("host separators preserve nested boundaries, null slots and individual pipeline records", """
+Write-Host -Separator '|' 3,4
+Write-Host (@(1,2),@(),@(3,$null,4)) -Separator ':'
+Write-Host -Object (1,2) -Separator $null
+1,2 | Write-Host -Separator ','
+""", [new("Information", "3|4"), new("Information", "1:2::3::4"), new("Information", "12"),
+                new("Information", "1"), new("Information", "2")]),
+            ("host arguments, empty strings and redirected messages", """
+Write-Host -NoNewline (1,2) (3,4)
+Write-Host -Separator '/' ([ordered]@{Key=1}) ([pscustomobject][ordered]@{Name='red';Count=2})
+Write-Host -Separator ',' '' 4 ''
+$r=Write-Host -Separator '|' (1,2) 6>&1; "$($r.MessageData.Message)/$r"
+""", [new("Information", "1 2 3 4"), new("Information", "[Key, 1]/@{Name=red; Count=2}"),
+                new("Information", ",4,"), new("Output", "1|2/1|2")]),
+            ("visible and redirected null information retain null message data", """
+Write-Information $null -InformationAction Continue -InformationVariable iv
+$r=Write-Information $null 6>&1
+"$($null -eq $iv[0].MessageData)/$($null -eq $r.MessageData)/$([string]$r)"
+Write-Information '' -InformationAction Continue
+Write-Information -MessageData $null -InformationAction SilentlyContinue
+Write-Host $null
+""", [new("Information", "System.Management.Automation.InformationRecord"),
+                new("Output", "True/True/System.Management.Automation.InformationRecord"), new("Information", ""), new("Information", "")]),
             ("diagnostic record filters and informational base type", """
 function Send-Diagnostics {
     Write-Error 'err'; Write-Warning 'warn'; Write-Verbose 'verbose' -Verbose

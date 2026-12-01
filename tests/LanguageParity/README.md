@@ -1,6 +1,8 @@
 # Language parity
 
-`Cases.ps1` supplies the same scripts to the native PowerShell LTS engine, the managed runtime, and the published browser package. Each example has a fresh session. Valid scripts compare the stream and text of every record in order. For malformed scripts, the native parser records its error IDs, and each engine must reject the script before its first assignment runs.
+`Cases.ps1` supplies the same scripts to native PowerShell LTS, the managed runtime, and the published browser package. Each example starts in its own session. The native observer runs the script at the runspace root and records success output and visible diagnostics in order. Success values use PowerShell string conversion. To test object or array shape, have the script emit its type, count, or selected properties.
+
+Use a script block for a case that returns normally. Use a string for malformed source. The harness records the native parse error IDs and checks that the script never reaches its first assignment. Use `@{ terminates = { ... } }` for a script that starts and then aborts. The harness compares the terminating error message with native PowerShell. A second invocation in the same session checks how far execution reached. For custom examples, pass a dictionary with the same format to `-Cases`.
 
 Run the managed Release verifier and publish BrowserHost first. From the repository root, start a fresh `pwsh -NoProfile` process using the current PowerShell LTS update. Set `$ltsVersion` to the independently selected reference version. This example uses the default full-featured Release assembly.
 

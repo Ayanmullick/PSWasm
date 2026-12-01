@@ -29,40 +29,40 @@ Get-Command ConvertTo-Html | Select-Object -ExpandProperty Name
     "</table>"
 ]);
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Invoke-WebRequest -Uri 'https://example.test/'",
-    "Command 'Invoke-WebRequest' is not registered in this browser runtime.");
+    "Invoke-WebRequest");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Invoke-RestMethod -Uri 'https://example.test/'",
-    "Command 'Invoke-RestMethod' is not registered in this browser runtime.");
+    "Invoke-RestMethod");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Connect-AzAccount -ClientId 'client'",
-    "Command 'Connect-AzAccount' is not registered in this browser runtime.");
+    "Connect-AzAccount");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Get-AzAccessToken -ResourceUrl 'https://cosmos.azure.com/'",
-    "Command 'Get-AzAccessToken' is not registered in this browser runtime.");
+    "Get-AzAccessToken");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Invoke-AzRestMethod -Path '/subscriptions/sub-1?api-version=2021-04-01'",
-    "Command 'Invoke-AzRestMethod' is not registered in this browser runtime.");
+    "Invoke-AzRestMethod");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "New-DomSession -Name Main -Target document",
-    "Command 'New-DomSession' is not registered in this browser runtime.");
+    "New-DomSession");
 
-await ExpectRuntimeErrorAsync(
+await ExpectMissingCommandAsync(
     runtime,
     "Set-DomHtml '#output' '<strong>Ready</strong>'",
-    "Command 'Set-DomHtml' is not registered in this browser runtime.");
+    "Set-DomHtml");
 
 await ExpectRuntimeErrorAsync(
     runtime,
@@ -87,6 +87,14 @@ static async ValueTask ExpectLinesAsync(PowerShellWasmRuntime runtime, string sc
     {
         Fail($"Expected lines:{Environment.NewLine}{string.Join(Environment.NewLine, expected)}{Environment.NewLine}Actual:{Environment.NewLine}{result.Text}");
     }
+}
+
+static async ValueTask ExpectMissingCommandAsync(PowerShellWasmRuntime runtime, string script, string name)
+{
+    var records = (await runtime.ExecuteAsync(script)).Records;
+    if (records.Count != 1 || records[0].Stream != "Error" ||
+        records[0].Text != $"Command '{name}' is not registered in this browser runtime.")
+        Fail($"Expected a command-not-found error for '{name}'.");
 }
 
 static async ValueTask ExpectRuntimeErrorAsync(PowerShellWasmRuntime runtime, string script, string expectedMessage)

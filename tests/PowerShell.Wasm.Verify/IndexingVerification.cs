@@ -8,6 +8,53 @@ internal static class IndexingVerification
         // Invalid indexes use catch markers so coverage does not depend on localized error text.
         var cases = new (string Name, string Script, PowerShellWasmOutputRecord[] Expected)[]
         {
+            ("null receivers and null keys on reads and writes", """
+$ErrorActionPreference='SilentlyContinue'; $keep=5; $keep=$null[0]
+"$?/$keep/$($Error[0].FullyQualifiedErrorId)"
+$map=@{x=1}; $map[$null]=9; "$?/$($map.x)/$($Error[0].FullyQualifiedErrorId)"
+try { $null[$null]=2 } catch { "$($_.Exception.GetType().FullName)/$($_.FullyQualifiedErrorId)/$($_.Exception.Message)" }
+try { $map[$null] } catch { $_.FullyQualifiedErrorId }
+""", [new("Output", "False/5/NullArray"), new("Output", "False/1/NullArrayIndex"),
+                new("Output", "System.Management.Automation.RuntimeException/NullArray/Cannot index into a null array."), new("Output", "NullArrayIndex")]),
+            ("unsupported index conversion preserves the receiver's read and write behavior", """
+$a=1,2; $ErrorActionPreference='SilentlyContinue'; $a['bad']=3; "$?/$($a -join ',')/$($Error[0].FullyQualifiedErrorId)"
+try { $a['bad']=3 } catch [System.Management.Automation.PSInvalidCastException] {
+    "$($_.Exception.GetType().FullName)/$($_.FullyQualifiedErrorId)/$($_.Exception.Message)"
+}
+$r=$a['bad']; "$?/$($null -eq $r)"
+try { $a[@{key=1}] } catch { $_.Exception.Message }
+$l=[System.Collections.Generic.List[int]]@(1,2); @($l[@{key=1}]).Count
+""", [new("Output", "False/1,2/InvalidCastFromStringToInteger"), new("Output",
+                "System.Management.Automation.PSInvalidCastException/InvalidCastFromStringToInteger/Cannot convert value \"bad\" to type \"System.Int32\". " +
+                "Error: \"The input string 'bad' was not in a correct format.\""),
+                new("Output", "True/True"), new("Output", """Cannot convert the "System.Object[]" value of type "System.Object[]" to type "System.Int32"."""),
+                new("Output", "0")]),
+            ("array, list and ordered-map selection of writable indexers", """
+$a=1,2; try{$a[0,1]=4}catch{"$($_.FullyQualifiedErrorId)/$($_.Exception.Message)"}
+$l=[System.Collections.Generic.List[int]]@(1,2); try{$l[0,1]=4}catch{"$($_.FullyQualifiedErrorId)/$($_.Exception.Message)"}
+$m=[ordered]@{x=1}; try{$m[-1]=5}catch{"$($_.FullyQualifiedErrorId)/$($_.Exception.Message)"}; $m[-1]
+""", [new("Output", "ArraySliceAssignmentFailed/Array assignment to [0,1] failed because assignment to slices is not supported."),
+                new("Output", "CannotIndex/Unable to index into an object of type \"System.Collections.Generic.List`1[System.Int32]\"."),
+                new("Output", "System.ArgumentOutOfRangeException/Specified argument was out of the range of valid values. (Parameter 'index')"), new("Output", "1")]),
+            ("bounds failure is an array statement error after element conversion", """
+$a=1,2; $a[-1]=7; $a[-3]=4
+"$?/$($a -join ',')/$($Error[0].FullyQualifiedErrorId)"
+try { $a[2]=8 } catch [System.IndexOutOfRangeException] {
+    "$($_.Exception.GetType().FullName)/$($null -eq $_.TargetObject)/$($_.Exception.Message)"
+}
+[int[]]$typed=1,2; try{$typed[2]='bad'}catch{$_.FullyQualifiedErrorId}
+""", [new("Error", "Index was outside the bounds of the array."), new("Output", "False/1,7/System.IndexOutOfRangeException"),
+                new("Output", "System.IndexOutOfRangeException/True/Index was outside the bounds of the array."), new("Output", "InvalidCastFromStringToInteger")]),
+            ("list bounds distinguish reads from writes and retain typed catch dispatch", """
+$l=[System.Collections.Generic.List[int]]@(1,2); $l[-2]=8; $ErrorActionPreference='SilentlyContinue'; $l[2]=4
+"$?/$($l -join ',')/$($Error[0].FullyQualifiedErrorId)"
+try { $l[-3]=9 } catch [System.ArgumentException] {
+    "$($_.Exception.GetType().FullName)/$($null -eq $_.TargetObject)/$($_.Exception.Message)"
+}
+$r=$l[4]; "read=$($null -eq $r)"
+""", [new("Output", "False/8,2/System.ArgumentOutOfRangeException"), new("Output",
+                "System.ArgumentOutOfRangeException/True/Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')"),
+                new("Output", "read=True")]),
             ("index_array_scalar", """
 $a=10,20,30;$r=$a[1];"value=$r;type=$($r.GetType().Name);count=$($r.Count)"
 """, [new("Output", "value=20;type=Int32;count=1")]),

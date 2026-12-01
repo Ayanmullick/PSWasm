@@ -23,6 +23,23 @@ internal static class SwitchMatchVerification
             ("wildcard_case_sensitive", "switch -Wildcard -CaseSensitive ('Cat') { 'c*' {'bad'}; 'C*' {'match'} }", ["match"]),
             ("regex_case_insensitive", "switch -Regex ('Cat') { '^c.t$' {'match'}; default {'miss'} }", ["match"]),
             ("regex_case_sensitive", "switch -Regex -CaseSensitive ('Cat') { '^c.t$' {'bad'}; '^C.t$' {'match'} }", ["match"]),
+            ("invalid_patterns_abort_the_switch_and_resume_after_it", """
+$ErrorActionPreference='SilentlyContinue'
+switch -Regex ('a','b') { '[' {'hit'} default {'unexpected'} }
+"regex=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+switch -Wildcard ('a','b') { '[' {'hit'} default {'unexpected'} }
+"wildcard=$?/$($Error.Count)/$($Error[0].FullyQualifiedErrorId)/$($Error[0].Exception.Message)"
+""", ["regex=False/1/InvalidRegularExpression/The regular expression pattern [ is not valid.",
+      "wildcard=False/2/RuntimeException/The specified wildcard character pattern is not valid: ["]),
+            ("invalid_regex_preserves_the_wrapper_and_typed_parser_error", """
+try { switch -Regex ('a') { '[' {'unexpected'} } } catch [System.Management.Automation.RuntimeException] {
+    "outer=$($_.Exception.GetType().Name)/$($_.FullyQualifiedErrorId)/$($_.TargetObject)"
+}
+try { switch -Regex ('a') { '[' {'unexpected'} } } catch [System.Text.RegularExpressions.RegexParseException] {
+    "inner=$($_.Exception.GetType().Name)/$($_.Exception.Message)/$($Error[0].Exception.GetType().Name)"
+}
+""", ["outer=RuntimeException/InvalidRegularExpression/[",
+      "inner=RegexParseException/Invalid pattern '[' at offset 1. Unterminated [] set./RuntimeException"]),
             ("default_multiple_exact_matches", "switch ('cat') { 'cat' {'first'}; 'CAT' {'second'}; default {'bad'} }", ["first", "second"]),
             ("predicate_inherits_active_function_and_pipeline", """
 function Test-SwitchScope($Fruit) {
