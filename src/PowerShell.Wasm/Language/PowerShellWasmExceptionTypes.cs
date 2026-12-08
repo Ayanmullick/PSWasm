@@ -46,6 +46,7 @@ internal static class PowerShellWasmExceptionTypes
         ["System.Management.Automation.ParseException"] = Runtime,
         ["System.Management.Automation.WildcardPatternException"] = Runtime,
         ["System.Management.Automation.SessionStateException"] = Runtime,
+        ["System.Management.Automation.ItemNotFoundException"] = "System.Management.Automation.SessionStateException",
         [SessionStateUnauthorized] = "System.Management.Automation.SessionStateException",
         ["System.Management.Automation.ParameterBindingException"] = Runtime,
         ["System.Management.Automation.ParameterBindingArgumentTransformationException"] = "System.Management.Automation.ParameterBindingException",

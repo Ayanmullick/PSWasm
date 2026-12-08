@@ -121,6 +121,8 @@ internal static class PowerShellWasmDotNetBridge
         aliases["System.Array"] = ArrayType;
         aliases["hashtable"] = HashtableType;
         aliases["System.Collections.Hashtable"] = HashtableType;
+        aliases["Management.Automation.OrderedHashtable"] = PowerShellWasmOrderedHashtable.TypeName;
+        aliases[PowerShellWasmOrderedHashtable.TypeName] = PowerShellWasmOrderedHashtable.TypeName;
         aliases["ordered"] = OrderedDictionaryType;
         aliases["Collections.Specialized.OrderedDictionary"] = OrderedDictionaryType;
         aliases[OrderedDictionaryType] = OrderedDictionaryType;
@@ -372,6 +374,7 @@ internal static class PowerShellWasmDotNetBridge
             TimeZoneInfoType => input is TimeZoneInfo,
             ArrayType => input is Array,
             HashtableType => input is Hashtable,
+            PowerShellWasmOrderedHashtable.TypeName => input is PowerShellWasmOrderedHashtable,
             OrderedDictionaryType => input is OrderedDictionary,
             DictionaryType => input is IDictionary and not PowerShellWasmCustomObject,
             ArrayListType => input is ArrayList,
@@ -1012,6 +1015,7 @@ internal static class PowerShellWasmDotNetBridge
         OrderedDictionary => OrderedDictionaryType,
         PowerShellWasmDictionaryBase => "System.Management.Automation.PSObject",
         PowerShellWasmDiagnosticRecord diagnostic => diagnostic.TypeName,
+        PowerShellWasmOrderedHashtable => PowerShellWasmOrderedHashtable.TypeName,
         Hashtable => HashtableType,
         PowerShellWasmCustomObject => "System.Management.Automation.PSCustomObject",
         DictionaryEntry => "System.Collections.DictionaryEntry",
@@ -1130,7 +1134,8 @@ internal static class PowerShellWasmDotNetBridge
                 return dictionary.GetEnumerator();
             case "tostring":
                 RequireArgumentCount(method, arguments, 0);
-                return dictionary is Hashtable ? HashtableType : dictionary.ToString();
+                return dictionary is PowerShellWasmOrderedHashtable ? PowerShellWasmOrderedHashtable.TypeName
+                    : dictionary is Hashtable ? HashtableType : dictionary.ToString();
             default:
                 throw new InvalidOperationException($"Method '{method.Name}' is not available in this browser-safe runtime.");
         }

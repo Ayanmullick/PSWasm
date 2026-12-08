@@ -569,13 +569,8 @@ public sealed class PowerShellWasmExecutionContext
         ThrowForStoppingPreference(preference, "InformationPreference", record.Value);
     }
 
-    public async ValueTask WriteHostAsync(object? value, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var record = CreateHostRecord(value, out var preference);
-        await WriteOutputAsync(record, cancellationToken);
-        ThrowForStoppingPreference(preference, "InformationPreference", record.Value);
-    }
+    public ValueTask WriteHostAsync(object? value, CancellationToken cancellationToken = default) =>
+        WriteStreamCoreAsync("Information", value, cancellationToken, host: true);
 
     private PowerShellWasmStreamRecord CreateHostRecord(object? value, out string preference)
     {
@@ -594,17 +589,72 @@ public sealed class PowerShellWasmExecutionContext
         ThrowForStoppingPreference(preference, GetStreamPreferenceName(streamName), value);
     }
 
-    public async ValueTask WriteStreamAsync(string streamName, object? value, CancellationToken cancellationToken = default)
+    public ValueTask WriteStreamAsync(string streamName, object? value, CancellationToken cancellationToken = default) =>
+        WriteStreamCoreAsync(streamName, value, cancellationToken);
+
+    // MshCommandRuntime.ActionPreferenceStopException identifies the emitting cmdlet after delivering its diagnostic.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs
+    internal async ValueTask WriteStreamCoreAsync(string streamName, object? value, CancellationToken cancellationToken,
+        string? command = null, bool host = false, string? stopMessage = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var record = CreateStreamRecord(streamName, value, out var preference);
+        var record = host ? CreateHostRecord(value, out var preference) : CreateStreamRecord(streamName, value, out preference);
         if (record is not null) await WriteOutputAsync(record, cancellationToken);
-        ThrowForStoppingPreference(preference, GetStreamPreferenceName(streamName), value);
+        var preferenceName = GetStreamPreferenceName(streamName);
+        if (command is not null && preference.Equals("Stop", StringComparison.OrdinalIgnoreCase))
+        {
+            var message = $"The running command stopped because the preference variable \"{preferenceName}\" or common parameter is set to Stop: {stopMessage ?? value?.ToString()}";
+            var commandType = "Microsoft.PowerShell.Commands." + command.Replace("-", "", StringComparison.Ordinal) + "Command";
+            throw CreateCmdletException(command, commandType, "ActionPreferenceStopException", "ActionPreferenceStop",
+                "OperationStopped", message, stopScript: true);
+        }
+        ThrowForStoppingPreference(preference, preferenceName, value);
     }
 
     internal ValueTask WritePipelineBindingErrorAsync(string id, string type, string message, object? input, CancellationToken token,
         bool scriptParameter = false, Exception? sourceError = null) =>
         WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input, scriptParameter, sourceError), token);
+
+    // Write-Error reports invocation information from the calling script function, while its category activity remains Write-Error.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Write.cs#L311-L362
+    internal ValueTask WriteUserErrorAsync(string message, PowerShellWasmCommandContext context, CancellationToken token)
+    {
+        var category = context.Parameters.TryGetValue("Category", out var argument)
+            ? PowerShellWasmCommonParameters.BindEnum<ErrorCategory>("Category", argument, "System.Management.Automation.ErrorCategory",
+                ErrorCategoryNames, (bindingId, detail) => CreateCmdletException("Write-Error", "Microsoft.PowerShell.Commands.WriteErrorCommand",
+                    "ParameterBindingException", bindingId, bindingId == "ParameterBindingFailed" ? "WriteError" : "InvalidArgument", detail))
+            : ErrorCategory.NotSpecified;
+        var id = context.GetString("ErrorId");
+        if (string.IsNullOrEmpty(id)) id = PowerShellWasmExceptionTypes.WriteError;
+        if (_frame.ScriptCommandName is { } caller) id += "," + caller;
+        var error = PowerShellWasmExceptionTypes.Create(PowerShellWasmExceptionTypes.WriteError, message);
+        var record = CreateErrorRecord(error, "WriteErrorException", id, message);
+        var target = context.Parameters.GetValueOrDefault("TargetObject");
+        var targetType = target is PowerShellWasmCustomObject ? "PSObject" : target is null ? ""
+            : (PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(target) ?? target.GetType().Name).Split('.').Last();
+        record["TargetObject"] = target;
+        record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Category"] = category.ToString(),
+            ["Activity"] = CategoryDetail("CategoryActivity", "Write-Error"),
+            ["Reason"] = CategoryDetail("CategoryReason", "WriteErrorException"),
+            ["TargetName"] = CategoryDetail("CategoryTargetName", target is PowerShellWasmCustomObject custom
+                ? custom.ToString(null, CultureInfo.InvariantCulture) : target?.ToString() ?? ""),
+            ["TargetType"] = CategoryDetail("CategoryTargetType", targetType)
+        };
+        return WritePipelineBindingErrorAsync(id, "WriteErrorException", message, target, token, sourceError: error);
+
+        string CategoryDetail(string name, string fallback) => context.GetString(name) is { Length: > 0 } text ? text : fallback;
+    }
+
+    private enum ErrorCategory
+    {
+        NotSpecified, OpenError, CloseError, DeviceError, DeadlockDetected, InvalidArgument, InvalidData, InvalidOperation,
+        InvalidResult, InvalidType, MetadataError, NotImplemented, NotInstalled, ObjectNotFound, OperationStopped, OperationTimeout,
+        SyntaxError, ParserError, PermissionDenied, ResourceBusy, ResourceExists, ResourceUnavailable, ReadError, WriteError,
+        FromStdErr, SecurityError, ProtocolError, ConnectionError, AuthenticationError, LimitsExceeded, QuotaExceeded, NotEnabled
+    }
+    private static readonly string[] ErrorCategoryNames = Enum.GetNames<ErrorCategory>();
 
     internal ValueTask WriteCommandErrorAsync(string id, string type, string message, string category, string activity,
         object? target, CancellationToken token)
@@ -615,7 +665,8 @@ public sealed class PowerShellWasmExecutionContext
         record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["Category"] = category, ["Activity"] = activity, ["Reason"] = type,
-            ["TargetName"] = PowerShellWasmAstExecutor.ToInvariantString(target), ["TargetType"] = target is null ? "" : "PSObject"
+            ["TargetName"] = PowerShellWasmAstExecutor.ToInvariantString(target),
+            ["TargetType"] = target switch { null => "", string => "String", _ => "PSObject" }
         };
         return WritePipelineBindingErrorAsync(id, type, message, target, token, sourceError: error);
     }
@@ -647,6 +698,11 @@ public sealed class PowerShellWasmExecutionContext
             }
             return HasCommonStreamVariable(streamName) ? new PowerShellWasmStreamRecord(streamName, value, IsVisible: false) : null;
         }
+
+        // Write-Information delivers the record to captures and merged pipelines before stopping, without a host write.
+        if (streamName == "Information" && preference.Equals("Stop", StringComparison.OrdinalIgnoreCase))
+            return new(streamName, value, IsVisible: false,
+                diagnostic ?? PowerShellWasmDiagnosticRecord.Information(value, []), MergeWhenSilent: true);
 
         if (preference.Equals("SilentlyContinue", StringComparison.OrdinalIgnoreCase))
         {
@@ -759,7 +815,9 @@ public sealed class PowerShellWasmExecutionContext
         string category, string message, Exception? inner = null, string? innerType = null, bool stopScript = false)
     {
         var qualifiedId = id + "," + commandType;
-        var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, message, inner, innerType);
+        var fullType = type.Contains('.') ? type : "System.Management.Automation." + type;
+        type = fullType.Split('.').Last();
+        var error = PowerShellWasmExceptionTypes.Create(fullType, message, inner, innerType);
         var record = CreateErrorRecord(error, type, qualifiedId, qualifiedId);
         record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
@@ -1370,6 +1428,7 @@ public sealed class PowerShellWasmExecutionContext
     internal sealed class VariableFrame(VariableFrame? parent, bool isOverlay, PowerShellWasmVariableAnalysis.LocalSlots? optimizedTypes = null)
     {
         internal VariableFrame? Parent { get; } = parent;
+        internal string? ScriptCommandName { get; set; } = parent?.ScriptCommandName;
         internal bool IsOverlay { get; } = isOverlay;
         internal Dictionary<string, object?> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
         internal Dictionary<string, VariableConstraint> Constraints { get; } = new(StringComparer.OrdinalIgnoreCase);

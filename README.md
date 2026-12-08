@@ -65,7 +65,9 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 ## Supported Scope
 
-PSWasm targets the latest PowerShell LTS for its browser-safe language features. For example, `'C'..'A'` produces the characters C, B, A. If a hashtable has a key named `Count`, `$map.Count` reads that key and `$map.psbase.Count` gives the number of entries. See [Language Support](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support) for the supported semantics and [Language parity](tests/LanguageParity/README.md) to compare native, managed, and WebAssembly results.
+PSWasm targets the latest PowerShell LTS for its browser-safe language features. For example, `'C'..'A'` produces the characters C, B, A. If a hashtable has a key named `Count`, `$map.Count` reads that key and `$map.psbase.Count` gives the number of entries. See [Language Support](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support) for the supported semantics and [Build and Validation](https://github.com/Ayanmullick/PSWasm/wiki/Build-and-Validation#native-powershell-lts-parity) for the native, managed, and WebAssembly comparison procedure.
+
+When reading a JSON response, use `ConvertFrom-Json -AsHashtable` to preserve keys such as `id` and `ID` separately. Add `-DateKind String` to keep timestamps exactly as the API supplied them. [JSON import examples](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#importing-json).
 
 Use static parameter sets when a browser function accepts a page number or a title. In the BrowserHost example, `[ValidateRange(1,100)][int]$Number` accepts the text `'12'` in a splat and rejects page `101` before the function body runs. [Example source](samples/BrowserHost/wwwroot/index.html) · [Parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations).
 

@@ -200,7 +200,7 @@ Write-Output 1 -OutVariable seen | ForEach-Object -Process $($before=$seen; { $_
             ("asynchronous commands preserve output and awaited completion", VerifyAsyncCommandAsync),
             ("asynchronous command cancellation propagates without later output", VerifyCommandCancellationAsync),
             ("whole-invocation web commands do not repeat for each pipeline input", VerifySingleWebRequestAsync),
-            ("explicit JSON input preserves once-per-invocation compatibility", VerifyExplicitJsonInputAsync),
+            ("explicit JSON input rejects additional pipeline records and continues", VerifyExplicitJsonInputAsync),
             ("explicit Select-String input preserves once-per-invocation compatibility", VerifyExplicitSelectStringInputAsync)
         };
         foreach (var (name, run) in commandCases)
@@ -309,18 +309,26 @@ $captured=@(3,4 | Invoke-Legacy)
         var result = await runtime.ExecuteAsync(
             "1,2 | Invoke-WebRequest -Uri 'https://pipeline.example.test/' | ForEach-Object { $_.StatusCode }");
         if (requests != 1) throw new InvalidOperationException($"Expected one injected HTTP request, received {requests}.");
-        AssertRecords("whole-invocation web command", result, [new("Output", "200")]);
+        AssertRecords("whole-invocation web command", result, [
+            new("Progress", "Reading web response stream - Downloaded: 0 Bytes of 8 Bytes - 0%"),
+            new("Progress", "Reading web response stream - Downloaded: 8 Bytes of 8 Bytes - 100%"),
+            new("Progress", "Reading web response stream - Reading web response stream completed. Bytes downloaded: 8 - 100%"),
+            new("Output", "200")]);
     }
 
-    // Existing PSWasm compatibility: explicit InputObject wins over upstream input.
-    // Native PowerShell rejects this binding combination; these cases do not claim native parity.
+    // InputObject is already bound. PowerShell reports an error for each upstream record,
+    // and an empty pipeline neither supplies a record nor invokes the command with the explicit value.
     private static async ValueTask VerifyExplicitJsonInputAsync()
     {
         var result = await new PowerShellWasmRuntime().ExecuteAsync("""
 @(1,2 | ConvertFrom-Json -InputObject '{"value":1}').Count
 @(@() | ConvertFrom-Json -InputObject '{"value":1}').Count
+'continued'
 """);
-        AssertRecords("explicit JSON input", result, [new("Output", "1"), new("Output", "1")]);
+        const string unbound = "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
+            "or the input and its properties do not match any of the parameters that take pipeline input.";
+        AssertRecords("explicit JSON input", result, [new("Error", unbound), new("Error", unbound),
+            new("Output", "0"), new("Output", "0"), new("Output", "continued")]);
     }
 
     private static async ValueTask VerifyExplicitSelectStringInputAsync()

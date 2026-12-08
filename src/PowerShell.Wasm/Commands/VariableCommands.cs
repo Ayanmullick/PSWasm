@@ -1,35 +1,22 @@
+using System.Runtime.CompilerServices;
+using PSWasm.Language;
+
 namespace PSWasm.Commands;
 
-internal sealed class GetVariableCommand : IPowerShellWasmPipelineCommand
+internal sealed class GetVariableCommand() : NameParameterCommand("Get-Variable")
 {
-    public IReadOnlyCollection<string> SwitchParameters => ["ValueOnly"];
+    public override IReadOnlyCollection<string> SwitchParameters => ["ValueOnly"];
 
-    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    protected override async ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] names, CancellationToken cancellationToken)
     {
         var valueOnly = context.Parameters.TryGetValue("ValueOnly", out var valueOnlyValue) &&
             PowerShellWasmCommandUtilities.ToBoolean(valueOnlyValue);
-        var variables = SelectVariables(context);
-
-        foreach (var variable in variables)
+        var scope = VariableCommandUtilities.GetScope(context);
+        var patterns = names.DefaultIfEmpty("*");
+        await foreach (var variable in VariableCommandUtilities.ResolveNamesAsync(context, patterns, scope, "Get-Variable", cancellationToken))
         {
-            cancellationToken.ThrowIfCancellationRequested();
             await context.ExecutionContext.WriteOutputAsync(valueOnly ? variable.Value : CreateVariableRecord(variable.Key, variable.Value), cancellationToken);
         }
-
-        return;
-    }
-
-    private static IEnumerable<KeyValuePair<string, object?>> SelectVariables(PowerShellWasmCommandContext context)
-    {
-        var variables = context.ExecutionContext.GetRawVariables(VariableCommandUtilities.GetScope(context));
-        var names = VariableCommandUtilities.GetNames(context).ToArray();
-        if (names.Length == 0)
-        {
-            return variables.OrderBy(static item => item.Key, StringComparer.OrdinalIgnoreCase);
-        }
-
-        return VariableCommandUtilities.ResolveNames(context, names, variables)
-            .Select(name => new KeyValuePair<string, object?>(name, variables[name]));
     }
 
     private static Dictionary<string, object?> CreateVariableRecord(string name, object? value) =>
@@ -40,26 +27,25 @@ internal sealed class GetVariableCommand : IPowerShellWasmPipelineCommand
         };
 }
 
-internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
+internal sealed class SetVariableCommand() : NameParameterCommand("Set-Variable", mandatory: true)
 {
-    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    protected override async ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] names, CancellationToken cancellationToken)
     {
-        var names = GetNames(context).ToArray();
         if (names.Length == 0)
         {
             throw new InvalidOperationException("Set-Variable requires a variable name.");
         }
 
         var scope = VariableCommandUtilities.GetScope(context);
-        var variables = context.ExecutionContext.GetRawVariables(scope, searchParents: false);
         var value = GetValue(context);
         foreach (var name in names)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var matches = variables.Keys.Where(variableName => VariableCommandUtilities.NameMatches(variableName, name)).ToArray();
+            var variables = context.ExecutionContext.GetRawVariables(scope, searchParents: false);
+            var matches = variables.Keys.Where(variableName => PowerShellWasmWildcardPattern.MatchesCommandName(variableName, name, context, nameof(SetVariableCommand))).ToArray();
             if (matches.Length == 0)
             {
-                if (!VariableCommandUtilities.HasWildcard(name)) context.ExecutionContext.SetNewVariable(name, value, scope);
+                if (!PowerShellWasmWildcardPattern.ContainsWildcardCharacters(name)) context.ExecutionContext.SetNewVariable(name, value, scope);
                 continue;
             }
 
@@ -68,16 +54,6 @@ internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
                 await VariableCommandUtilities.CompleteWriteAsync(
                     context.ExecutionContext.SetVariableAsync(match, value, scope ?? "local", cancellationToken), nameof(SetVariableCommand));
         }
-    }
-
-    private static IEnumerable<string> GetNames(PowerShellWasmCommandContext context)
-    {
-        if (context.Parameters.TryGetValue("Name", out var parameterName))
-        {
-            return VariableCommandUtilities.EnumerateNames(parameterName);
-        }
-
-        return context.Arguments.Count > 0 ? VariableCommandUtilities.EnumerateNames(context.Arguments[0]) : [];
     }
 
     private static object? GetValue(PowerShellWasmCommandContext context)
@@ -92,46 +68,41 @@ internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
     }
 }
 
-internal sealed class ClearVariableCommand : IPowerShellWasmPipelineCommand
+internal sealed class ClearVariableCommand() : NameParameterCommand("Clear-Variable", mandatory: true)
 {
-    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    protected override async ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] names, CancellationToken cancellationToken)
     {
-        var names = VariableCommandUtilities.GetNames(context).ToArray();
         if (names.Length == 0)
         {
             throw new InvalidOperationException("Clear-Variable requires a variable name.");
         }
 
         var scope = VariableCommandUtilities.GetScope(context);
-        var variables = context.ExecutionContext.GetRawVariables(scope);
-        foreach (var name in VariableCommandUtilities.ResolveNames(context, names, variables))
+        await foreach (var variable in VariableCommandUtilities.ResolveNamesAsync(context, names, scope, "Clear-Variable", cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             await VariableCommandUtilities.CompleteWriteAsync(
-                context.ExecutionContext.ClearVariableAsync(name, scope, cancellationToken), nameof(ClearVariableCommand));
+                context.ExecutionContext.ClearVariableAsync(variable.Key, scope, cancellationToken), nameof(ClearVariableCommand));
         }
     }
 }
 
-internal sealed class RemoveVariableCommand : IPowerShellWasmPipelineCommand
+internal sealed class RemoveVariableCommand() : NameParameterCommand("Remove-Variable", mandatory: true)
 {
-    public ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    protected override async ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] names, CancellationToken cancellationToken)
     {
-        var names = VariableCommandUtilities.GetNames(context).ToArray();
         if (names.Length == 0)
         {
             throw new InvalidOperationException("Remove-Variable requires a variable name.");
         }
 
-        var scope = VariableCommandUtilities.GetScope(context);
-        var variables = context.ExecutionContext.GetRawVariables(scope, searchParents: false);
-        foreach (var name in VariableCommandUtilities.ResolveNames(context, names, variables))
+        var scope = VariableCommandUtilities.GetScope(context) ?? "local";
+        await foreach (var variable in VariableCommandUtilities.ResolveNamesAsync(context, names, scope, "Remove-Variable", cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            context.ExecutionContext.RemoveVariable(name, scope ?? "local");
+            context.ExecutionContext.RemoveVariable(variable.Key, scope);
         }
 
-        return ValueTask.CompletedTask;
     }
 }
 
@@ -148,7 +119,7 @@ internal static class VariableCommandUtilities
     }
 
     // Behavioral guidance: variable cmdlets select an exact -Scope view; only unscoped Get/Clear search parents.
-    // Removal defaults to local. Names are matched literally within that view before wildcard expansion.
+    // Removal defaults to local. The cmdlet matches name patterns against that view.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Var.cs#L148-L160
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Var.cs#L1140-L1169
     public static string? GetScope(PowerShellWasmCommandContext context)
@@ -159,53 +130,24 @@ internal static class VariableCommandUtilities
             ? throw new InvalidOperationException("The Scope parameter cannot be null or empty.") : scope;
     }
 
-    public static IEnumerable<string> GetNames(PowerShellWasmCommandContext context)
+    public static async IAsyncEnumerable<KeyValuePair<string, object?>> ResolveNamesAsync(PowerShellWasmCommandContext context,
+        IEnumerable<string> patterns, string? scope, string command,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        if (context.Parameters.TryGetValue("Name", out var parameterName))
+        var commandType = command.Replace("-", "") + "Command";
+        foreach (var pattern in patterns)
         {
-            foreach (var name in EnumerateNames(parameterName))
+            cancellationToken.ThrowIfCancellationRequested();
+            var variables = context.ExecutionContext.GetRawVariables(scope);
+            var matches = variables.Where(item => PowerShellWasmWildcardPattern.MatchesCommandName(item.Key, pattern, context, commandType))
+                .OrderBy(item => item.Key, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (matches.Length == 0 && !PowerShellWasmWildcardPattern.ContainsWildcardCharacters(pattern))
             {
-                yield return name;
+                await context.ExecutionContext.WriteCommandErrorAsync($"VariableNotFound,Microsoft.PowerShell.Commands.{commandType}",
+                    "ItemNotFoundException", $"Cannot find a variable with the name '{pattern}'.", "ObjectNotFound", command, pattern, cancellationToken);
             }
+            foreach (var match in matches) yield return match;
         }
-
-        foreach (var argument in context.Arguments)
-        {
-            foreach (var name in EnumerateNames(argument))
-            {
-                yield return name;
-            }
-        }
-    }
-
-    public static IEnumerable<string> ResolveNames(PowerShellWasmCommandContext context, IEnumerable<string> names,
-        IReadOnlyDictionary<string, object?> variables)
-    {
-        foreach (var name in names)
-        {
-            var matches = variables.Keys.Where(variableName => NameMatches(variableName, name))
-                .Order(StringComparer.OrdinalIgnoreCase).ToArray();
-            if (matches.Length == 0 && !HasWildcard(name))
-            {
-                context.ExecutionContext.WriteStream("Error", $"Cannot find a variable with the name '{name}'.");
-                continue;
-            }
-
-            foreach (var match in matches)
-            {
-                yield return match;
-            }
-        }
-    }
-
-    public static bool NameMatches(string name, string pattern)
-    {
-        if (!HasWildcard(pattern))
-        {
-            return name.Equals(pattern, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return MatchWildcard(name, pattern);
     }
 
     public static IEnumerable<string> EnumerateNames(object? value)
@@ -218,6 +160,17 @@ internal static class VariableCommandUtilities
                 yield return name;
             }
         }
+    }
+
+    // DOM session names expose the original simple '*' and '?' matching contract.
+    public static bool NameMatches(string name, string pattern)
+    {
+        if (!HasWildcard(pattern))
+        {
+            return name.Equals(pattern, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return MatchWildcard(name, pattern);
     }
 
     public static bool HasWildcard(string value) =>

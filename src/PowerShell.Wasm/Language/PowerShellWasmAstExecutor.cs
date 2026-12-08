@@ -864,11 +864,13 @@ internal sealed partial class PowerShellWasmAstExecutor(
         commands.TryGetValue(commandName, out var command);
         var isOutNull = scriptBlock is null && function is null && command is OutNullCommand;
         var isConvertToJson = scriptBlock is null && function is null && command is ConvertToJsonCommand;
+        var isConvertFromJson = scriptBlock is null && function is null && command is ConvertFromJsonCommand;
         string? repeatedDepthName = null;
         // A sole Out-Null is elided after evaluating its arguments, before binding or creating common capture variables.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L462-L502
         if (isOutNull && soleCommand) evaluatedEntries.Clear();
         string BuiltInParameterName(string name) => isOutNull ? OutNullCommand.ResolveParameter(executionContext, name)
+            : isConvertFromJson ? ConvertFromJsonCommand.ResolveParameter(executionContext, name)
             : isConvertToJson && name.Length > 0 && "Depth".StartsWith(name, StringComparison.OrdinalIgnoreCase) ? "Depth" : name;
         void BindJsonDepth(string name, object? value)
         {
@@ -894,6 +896,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
             if (!explicitNames.Add(name) && declarations is null)
             {
                 if (isConvertToJson && name == "Depth") continue;
+                if (isConvertFromJson) continue;
                 if (isOutNull) throw OutNullCommand.BindingError(executionContext, "ParameterAlreadyBound",
                     $"Cannot bind parameter because parameter '{name}' is specified more than once.");
                 throw new InvalidOperationException($"Parameter '-{name}' was specified more than once.");
@@ -933,7 +936,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
                             continue;
                         }
                         if (!splatNames.Add(name) && declarations is null)
+                        {
+                            if (isConvertFromJson) throw ConvertFromJsonCommand.DuplicateParameter(
+                                new PowerShellWasmCommandContext(executionContext, parameters, arguments, []), keyName);
                             throw new InvalidOperationException($"Parameter '-{name}' was supplied by more than one splat.");
+                        }
                         parameters[name] = PowerShellWasmOutput.AsCommandArgument(item.Value);
                         splatBindings?.Add(new(name, parameters[name]));
                     }
@@ -954,6 +961,11 @@ internal sealed partial class PowerShellWasmAstExecutor(
                 index++;
             }
             var parameterValue = entry.Value;
+            if (isConvertFromJson && canonicalName is "DateKind" or "Depth" or "InputObject" && !entry.HasValue)
+                throw ConvertFromJsonCommand.MissingArgument(executionContext, canonicalName);
+            if (isConvertFromJson && parameters.ContainsKey(canonicalName))
+                throw ConvertFromJsonCommand.DuplicateParameter(new PowerShellWasmCommandContext(executionContext, parameters, arguments, []),
+                    canonicalName == "Depth" && !entry.IsInline ? canonicalName : entry.Name);
             if (declarations is not null && declared is null && !IsCommonParameter(canonicalName))
             {
                 var marker = entry.ForwardedText ?? executionContext.MarkSplatParameter("-" + entry.Name + (entry.IsInline ? ":" : ""), entry.Name);
@@ -1279,6 +1291,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
                     ["PSCmdlet"] = executionContext.GetRawVariable("PSCmdlet"),
                     ["input"] = executionContext.GetRawVariable("input"), ["PSBoundParameters"] = executionContext.GetRawVariable("PSBoundParameters")
                 }) : executionContext.WithScriptScope(new Dictionary<string, object?>(), function.LocalTypes);
+            executionContext.CurrentFrame.ScriptCommandName = function.Name is "&" or "." ? null : function.Name;
             // Defaults and parameter conversions run in the persistent invocation scope before automatic variables are set.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/scriptparameterbindercontroller.cs#L77-L102
             var locals = await CreateParameterLocalsAsync(function.Parameters, parameters, arguments, null,
@@ -3573,7 +3586,7 @@ internal sealed partial class PowerShellWasmAstExecutor(
         return true;
     }
 
-    private static bool TryEnumerateCollectionOperatorOperand(
+    internal static bool TryEnumerateCollectionOperatorOperand(
         object? value,
         out IEnumerable<object?> items)
     {
@@ -5172,11 +5185,13 @@ internal sealed partial class PowerShellWasmAstExecutor(
 
     // Native string conversion joins collections or consumes an iterator with $OFS, without recursively expanding elements.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshObject.cs#L1093-L1127
-    private string ToExpandableString(object? value) =>
-        value is PowerShellWasmNoteProperties view ? ToExpandableString(view.Value)
-            : value is PowerShellWasmCustomObject custom ? FormatThrowMessage(custom)
+    private string ToExpandableString(object? value) => ToExpandableString(value, executionContext.OutputFieldSeparator);
+
+    internal static string ToExpandableString(object? value, string separator) =>
+        value is PowerShellWasmNoteProperties view ? ToExpandableString(view.Value, separator)
+            : value is PowerShellWasmCustomObject custom ? ToInvariantString(custom)
             : IsOperatorCollection(value)
-            ? string.Join(executionContext.OutputFieldSeparator,
+            ? string.Join(separator,
                 Enumerate(value).Select(item => item is PowerShellWasmCustomObject ? string.Empty : ToInvariantString(item)))
             : ToInvariantString(value);
 

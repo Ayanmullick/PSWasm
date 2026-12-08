@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace PSWasm.Commands;
 
@@ -16,7 +17,8 @@ internal sealed class InvokeWebRequestCommand(HttpClient httpClient) : IPowerShe
             context,
             "Invoke-WebRequest",
             cancellationToken);
-        await context.ExecutionContext.WriteOutputAsync(WebRequestCommandUtilities.CreateResponseObject(response.Message, response.Content), cancellationToken);
+        await context.ExecutionContext.WriteOutputAsync(
+            WebRequestCommandUtilities.CreateResponseObject(response.Message, response.Content, response.BytesRead), cancellationToken);
     }
 }
 
@@ -41,11 +43,12 @@ internal sealed class InvokeRestMethodCommand(HttpClient httpClient) : IPowerShe
     }
 }
 
-internal sealed class WebRequestCommandResponse(HttpResponseMessage message, string content) : IDisposable
+internal sealed class WebRequestCommandResponse(HttpResponseMessage message, string content, long bytesRead) : IDisposable
 {
     public HttpResponseMessage Message { get; } = message;
 
     public string Content { get; } = content;
+    public long BytesRead { get; } = bytesRead;
 
     public void Dispose() => Message.Dispose();
 }
@@ -64,22 +67,103 @@ internal static class WebRequestCommandUtilities
         AddHeaders(request, context);
         AddBody(request, context);
 
-        var response = await httpClient.SendAsync(request, cancellationToken);
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        var skipHttpErrorCheck = context.Parameters.TryGetValue("SkipHttpErrorCheck", out var skipValue) &&
-            PowerShellWasmCommandUtilities.ToBoolean(skipValue);
+        var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        try
+        {
+            var skipHttpErrorCheck = context.Parameters.TryGetValue("SkipHttpErrorCheck", out var skipValue) &&
+                PowerShellWasmCommandUtilities.ToBoolean(skipValue);
+            var httpError = !skipHttpErrorCheck && !response.IsSuccessStatusCode;
+            if (!httpError && commandName == "Invoke-RestMethod")
+            {
+                var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+                return new(response, DecodeText(bytes, response.Content.Headers.ContentType?.CharSet), bytes.Length);
+            }
 
-        if (!skipHttpErrorCheck && !response.IsSuccessStatusCode)
+            // The normal IWR path passes GetValueOrDefault(), while the shared error path preserves a missing length.
+            // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/CoreCLR/InvokeWebRequestCommand.CoreClr.cs#L40-L53
+            // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/Common/WebRequestPSCmdlet.Common.cs#L628-L636
+            var length = response.Content.Headers.ContentLength;
+            var body = await ReadResponseAsync(context.ExecutionContext, commandName, response.Content,
+                httpError ? length : length.GetValueOrDefault(), cancellationToken);
+            if (httpError)
+                throw new InvalidOperationException($"{commandName} failed with HTTP {(int)response.StatusCode} {response.ReasonPhrase}.");
+            return new(response, body.Text, body.BytesRead);
+        }
+        catch
         {
             response.Dispose();
-            throw new InvalidOperationException(
-                $"{commandName} failed with HTTP {(int)response.StatusCode} {response.ReasonPhrase}.");
+            throw;
         }
-
-        return new(response, content);
     }
 
-    public static Dictionary<string, object?> CreateResponseObject(HttpResponseMessage response, string content)
+    // Adapt WebResponseContentMemoryStream.Initialize to asynchronous browser fetch. Report each real read;
+    // the transport determines how many bytes arrive together.
+    // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/StreamHelper.cs#L194-L251
+    private static async Task<(string Text, long BytesRead)> ReadResponseAsync(PowerShellWasmExecutionContext context, string command,
+        HttpContent content, long? expected, CancellationToken token)
+    {
+        const string activity = "Reading web response stream";
+        var totalSize = expected is long known ? DisplaySize(known) : "???";
+        using var stream = await content.ReadAsStreamAsync(token);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[10000];
+        while (true)
+        {
+            await ReportAsync($"Downloaded: {DisplaySize(buffer.Length)} of {totalSize}");
+            var read = await stream.ReadAsync(chunk.AsMemory(), token);
+            if (read == 0) break;
+            buffer.Write(chunk, 0, read);
+        }
+        await ReportAsync($"Reading web response stream completed. Bytes downloaded: {buffer.Length}");
+        var text = DecodeText(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), content.Headers.ContentType?.CharSet);
+        return (text, buffer.Length);
+
+        ValueTask ReportAsync(string status)
+        {
+            var percent = expected is > 0 ? $" - {Math.Min(100, buffer.Length * 100 / expected.Value)}%" : "";
+            return context.WriteStreamCoreAsync("Progress", $"{activity} - {status}{percent}", token, command, stopMessage: activity);
+        }
+    }
+
+    // StreamHelper.DecodeStream decodes all bytes, including any BOM. When no HTTP charset resolves, an HTML
+    // meta or XML declaration in the first 1,024 characters can override UTF-8. Use encodings available to .NET.
+    // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/StreamHelper.cs#L482-L543
+    private static string DecodeText(ReadOnlySpan<byte> bytes, string? charset)
+    {
+        if (ResolveEncoding(charset) is { } specified) return specified.GetString(bytes);
+        var text = Encoding.UTF8.GetString(bytes);
+        var prefix = text.AsSpan(0, Math.Min(1024, text.Length));
+        if (!prefix.Contains('<')) return text;
+        var snippet = prefix.ToString();
+        var match = HtmlCharset.Match(snippet);
+        if (!match.Success) match = XmlEncoding.Match(snippet);
+        return match.Success && ResolveEncoding(match.Groups[1].Value) is { } encoding ? encoding.GetString(bytes) : text;
+    }
+
+    private const RegexOptions CharsetOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
+    private static readonly Regex HtmlCharset = new("""<meta\s+[^<>]*?\bcharset\s*=\s*["']?([\w.:-]+)""", CharsetOptions);
+    private static readonly Regex XmlEncoding = new("""<\?xml\s+[^<>]*?\bencoding\s*=\s*["']?([\w.:-]+)""", CharsetOptions);
+
+    private static Encoding? ResolveEncoding(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        try { return Encoding.GetEncoding(name.Trim('"')); }
+        catch (ArgumentException) { return null; }
+    }
+
+    // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/System.Management.Automation/engine/Utils.cs
+    private static string DisplaySize(long bytes) => bytes switch
+    {
+        < 1024L => $"{bytes} Bytes",
+        < (1L << 20) => $"{bytes / 1024d:0.0} KB",
+        < (1L << 30) => $"{bytes / (double)(1L << 20):0.0} MB",
+        < (1L << 40) => $"{bytes / (double)(1L << 30):0.000} GB",
+        < (1L << 50) => $"{bytes / (double)(1L << 40):0.00000} TB",
+        < (1L << 60) => $"{bytes / (double)(1L << 50):0.0000000} PB",
+        _ => $"{bytes / (double)(1L << 60):0.000000000} EB"
+    };
+
+    public static Dictionary<string, object?> CreateResponseObject(HttpResponseMessage response, string content, long bytesRead)
     {
         var headers = response.Headers.Concat(response.Content.Headers)
             .ToDictionary(static item => item.Key, static item => FormatHeaderValue(item.Value), StringComparer.OrdinalIgnoreCase);
@@ -92,7 +176,7 @@ internal static class WebRequestCommandUtilities
             ["Headers"] = headers,
             ["Content"] = content,
             ["RawContent"] = rawContent,
-            ["RawContentLength"] = response.Content.Headers.ContentLength ?? Encoding.UTF8.GetByteCount(content)
+            ["RawContentLength"] = bytesRead
         };
     }
 
@@ -109,7 +193,9 @@ internal static class WebRequestCommandUtilities
         }
         catch (Exception error) when (error is FormatException or InvalidOperationException or System.Text.Json.JsonException)
         {
-            throw new InvalidOperationException($"Invoke-RestMethod failed to parse JSON response: {error.Message}", error);
+            // Return the decoded response when JSON conversion fails, as the native REST cmdlet does.
+            // https://github.com/PowerShell/PowerShell/blob/v7.6.10/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/Common/InvokeRestMethodCommand.Common.cs#L125-L140
+            return content;
         }
     }
 

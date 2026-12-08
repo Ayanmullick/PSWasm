@@ -39,38 +39,8 @@ internal sealed class ConvertToJsonCommand : IPowerShellWasmPipelineCommand
             "To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".");
     }
 
-    private static int BindDepth(PowerShellWasmCommandContext context)
-    {
-        if (!context.Parameters.TryGetValue("Depth", out var value)) return 2;
-        value = PowerShellWasmOutput.AsNull(PowerShellWasmNoteProperties.Base(value));
-        int? depth = null;
-        if (value is not null)
-        {
-            if (value is System.Collections.IList)
-            {
-                const string reason = "Specified method is not supported.";
-                var message = $"Cannot convert '{value.GetType()}' to the type 'System.Int32' required by parameter 'Depth'. {reason}";
-                throw context.ExecutionContext.CreateCmdletException("ConvertTo-Json", CommandType, "ParameterBindingException",
-                    "CannotConvertArgument", "InvalidArgument", message, new NotSupportedException(reason), "System.NotSupportedException");
-            }
-            try { depth = (int)PowerShellWasmAstExecutor.CastValue("int", value)!; }
-            catch (Exception error) when (error is InvalidOperationException or InvalidCastException or FormatException or OverflowException)
-            {
-                var reason = value is DateTime date
-                    ? $"Cannot convert value \"{date.ToString(CultureInfo.CurrentCulture)}\" to type \"System.Int32\". Error: \"Invalid cast from 'DateTime' to 'Int32'.\""
-                    : PowerShellWasmAstExecutor.PrimitiveCastDiagnostic(value, "System.Int32", error.GetBaseException()).Message;
-                throw context.ExecutionContext.CreateCmdletException("ConvertTo-Json", CommandType, "ParameterBindingException",
-                    "CannotConvertArgumentNoMessage", "InvalidArgument", $"Cannot bind parameter 'Depth'. {reason}",
-                    new InvalidCastException(reason), PowerShellWasmExceptionTypes.InvalidCast);
-            }
-        }
-
-        if (DepthRange.Validate(depth) is { } failure)
-            throw context.ExecutionContext.CreateCmdletException("ConvertTo-Json", CommandType, "ParameterBindingValidationException",
-                "ParameterArgumentValidationError", "InvalidData", $"Cannot validate argument on parameter 'Depth'. {failure}",
-                new InvalidOperationException(failure), "System.Management.Automation.ValidationMetadataException");
-        return depth!.Value;
-    }
+    private static int BindDepth(PowerShellWasmCommandContext context) =>
+        JsonDepthParameter.Bind(context, "ConvertTo-Json", CommandType, 2, DepthRange);
 
     private static async ValueTask WriteJsonAsync(PowerShellWasmCommandContext context, int depth, CancellationToken cancellationToken)
     {
@@ -83,13 +53,7 @@ internal sealed class ConvertToJsonCommand : IPowerShellWasmPipelineCommand
         if (truncated)
         {
             var warning = $"Resulting JSON is truncated as serialization has exceeded the set depth of {depth}.";
-            try { await execution.WriteStreamAsync("Warning", warning, cancellationToken); }
-            catch (InvalidOperationException error) when (PowerShellWasmExceptionTypes.DisplayType(error) == PowerShellWasmExceptionTypes.PreferenceStop
-                && string.Equals(execution.GetVariable("WarningPreference")?.ToString(), "Stop", StringComparison.OrdinalIgnoreCase))
-            {
-                throw execution.CreateCmdletException("ConvertTo-Json", CommandType, "ActionPreferenceStopException", "ActionPreferenceStop",
-                    "OperationStopped", $"The running command stopped because the preference variable \"WarningPreference\" or common parameter is set to Stop: {warning}", stopScript: true);
-            }
+            await execution.WriteStreamCoreAsync("Warning", warning, cancellationToken, "ConvertTo-Json");
         }
         await execution.WriteOutputAsync(json, cancellationToken);
     }
@@ -116,25 +80,142 @@ internal sealed class ConvertToJsonCommand : IPowerShellWasmPipelineCommand
 
 internal sealed class ConvertFromJsonCommand : IPowerShellWasmPipelineCommand
 {
-    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput) =>
-        context.Parameters.ContainsKey("InputObject")
-            ? new PowerShellWasmBufferedProcessor(this, context, hasPipelineInput)
-            : new PowerShellWasmPerRecordProcessor(this, context, hasPipelineInput);
+    private const string CommandType = "Microsoft.PowerShell.Commands.ConvertFromJsonCommand";
+    // The import limit counts JSON containers, defaults to 1024, and accepts positive Int32 values.
+    // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/ConvertFromJsonCommand.cs#L37-L43
+    private static readonly ParameterRangeKindValidation DepthRange = new(ParameterRangeKind.Positive);
+    private static readonly string[] Switches = ["AsHashtable", "NoEnumerate"];
 
-    public IReadOnlyCollection<string> SwitchParameters => ["NoEnumerate"];
+    internal static string ResolveParameter(PowerShellWasmExecutionContext context, string name)
+    {
+        if (name.Equals("d", StringComparison.OrdinalIgnoreCase))
+            throw context.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException", "AmbiguousParameter",
+                "InvalidArgument", $"Parameter cannot be processed because the parameter name '{name}' is ambiguous. Possible matches include: -Depth -DateKind -Debug.");
+        if ("InputObject".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "InputObject";
+        if ("DateKind".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "DateKind";
+        if ("Depth".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "Depth";
+        return Switches.FirstOrDefault(parameter => parameter.StartsWith(name, StringComparison.OrdinalIgnoreCase)) ?? name;
+    }
+
+    internal static Exception MissingArgument(PowerShellWasmExecutionContext context, string name) =>
+        context.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException", "MissingArgument", "InvalidArgument",
+            $"Missing an argument for parameter '{name}'. Specify a parameter of type '{name switch { "DateKind" => "Microsoft.PowerShell.Commands.JsonDateKind", "Depth" => "System.Int32", _ => "System.String" }}' and try again.");
+
+    internal static Exception DuplicateParameter(PowerShellWasmCommandContext context, string name)
+    {
+        GetOptions(context);
+        BindSwitch(context, "NoEnumerate");
+        return context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException", "ParameterAlreadyBound",
+            "InvalidArgument", $"Cannot bind parameter because parameter '{name}' is specified more than once. " +
+            "To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".");
+    }
+
+    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput)
+    {
+        var options = GetOptions(context);
+        var noEnumerate = BindSwitch(context, "NoEnumerate");
+        var explicitInput = context.Parameters.TryGetValue("InputObject", out var input);
+        if (!explicitInput && context.Arguments.Count != 0) { explicitInput = true; input = context.Arguments[0]; }
+        if (input is not null) input = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(input));
+        if (explicitInput && input is null)
+            throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingValidationException",
+                "ParameterArgumentValidationErrorNullNotAllowed", "InvalidData", NullInputMessage);
+        var positionalCount = context.Parameters.ContainsKey("InputObject") ? 0 : 1;
+        if (context.Arguments.Count > positionalCount)
+        {
+            var extra = PowerShellWasmOutput.AsNull(context.Arguments[positionalCount]);
+            var text = extra is null ? "$null" : Convert.ToString(extra, CultureInfo.CurrentCulture);
+            throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException",
+                "PositionalParameterNotFound", "InvalidArgument", $"A positional parameter cannot be found that accepts argument '{text}'.");
+        }
+        return new InputProcessor(context, options, noEnumerate, hasPipelineInput, explicitInput, input);
+    }
+
+    public IReadOnlyCollection<string> SwitchParameters => Switches;
 
     public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
-        var noEnumerate = PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("NoEnumerate"));
-        foreach (var input in GetInputs(context))
-        {
-            var json = PowerShellWasmCommandUtilities.ToInvariantString(input);
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                continue;
-            }
+        var processor = CreateProcessor(context, context.PipelineInput.Count != 0);
+        foreach (var item in context.PipelineInput) await processor.ProcessAsync(item, cancellationToken);
+        await processor.CompleteAsync(cancellationToken);
+    }
 
-            var value = PowerShellWasmJson.ConvertFromJson(json);
+    private const string NullInputMessage = "Cannot bind argument to parameter 'InputObject' because it is null.";
+
+    // Binding failures occur as each record arrives. Successful strings are buffered until EndProcessing.
+    private sealed class InputProcessor(PowerShellWasmCommandContext context, JsonImportOptions options, bool noEnumerate,
+        bool hasPipelineInput, bool explicitInput, object? input) : IPowerShellWasmPipelineProcessor
+    {
+        private readonly List<string> inputs = [];
+        public ValueTask BeginAsync(CancellationToken token) => ValueTask.CompletedTask;
+        public ValueTask ProcessAsync(object? record, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            record = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(record));
+            if (explicitInput)
+                return context.ExecutionContext.WriteCommandErrorAsync("InputObjectNotBound," + CommandType, "ParameterBindingException",
+                    "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
+                    "or the input and its properties do not match any of the parameters that take pipeline input.", "InvalidArgument", "ConvertFrom-Json", record, token);
+            if (record is null)
+                return context.ExecutionContext.WriteCommandErrorAsync("ParameterArgumentValidationErrorNullNotAllowed," + CommandType,
+                    "ParameterBindingValidationException", NullInputMessage, "InvalidData", "ConvertFrom-Json", null, token);
+            inputs.Add(PowerShellWasmCommandUtilities.ToInvariantString(record));
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask CompleteAsync(CancellationToken token)
+        {
+            if (!hasPipelineInput && explicitInput) inputs.Add(PowerShellWasmCommandUtilities.ToInvariantString(input));
+            return ReadAsync(context, options, noEnumerate, inputs, token);
+        }
+    }
+
+    private static JsonImportOptions GetOptions(PowerShellWasmCommandContext context) =>
+        new(context.ExecutionContext, BindSwitch(context, "AsHashtable"), BindDateKind(context),
+            JsonDepthParameter.Bind(context, "ConvertFrom-Json", CommandType, 1024, DepthRange));
+
+    private static async ValueTask ReadAsync(PowerShellWasmCommandContext context, JsonImportOptions options, bool noEnumerate,
+        IReadOnlyList<string> inputs, CancellationToken cancellationToken)
+    {
+        if (inputs.Count == 0) return;
+        // EndProcessing first tries one complete record, then joins the lines if that record is incomplete
+        // or produced null. A completed first record means each remaining record is a separate document.
+        // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/ConvertFromJsonCommand.cs#L65-L119
+        object? first;
+        try { first = ParseDocument(inputs[0], retryIncomplete: inputs.Count > 1); }
+        catch (JsonException) when (inputs.Count > 1)
+        {
+            await WriteAsync(ParseDocument(string.Join(Environment.NewLine, inputs)));
+            return;
+        }
+        await WriteAsync(first);
+        if (inputs.Count == 1) return;
+        if (first is null) await WriteAsync(ParseDocument(string.Join(Environment.NewLine, inputs)));
+        else
+            for (var i = 1; i < inputs.Count; i++) await WriteAsync(ParseDocument(inputs[i]));
+
+        // PowerShell wraps the JSON reader's failure as ArgumentException. Keep the browser BCL
+        // reader's explanation and location as the inner failure, after any multiline retry.
+        // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/JsonObject.cs#L236-L243
+        object? ParseDocument(string text, bool retryIncomplete = false)
+        {
+            try { return PowerShellWasmJson.ConvertFromJson(text, options); }
+            catch (JsonException error) when (!retryIncomplete)
+            {
+                throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "System.ArgumentException",
+                    "System.ArgumentException", "NotSpecified", $"Conversion from JSON failed with error: {error.Message}",
+                    error, error.GetType().FullName);
+            }
+            catch (ArgumentOutOfRangeException error)
+            {
+                const string type = "System.ArgumentOutOfRangeException";
+                throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, type, type,
+                    "NotSpecified", error.Message);
+            }
+        }
+
+        async ValueTask WriteAsync(object? value)
+        {
             if (noEnumerate)
             {
                 await context.ExecutionContext.WriteOutputAsync(value, cancellationToken);
@@ -146,34 +227,100 @@ internal sealed class ConvertFromJsonCommand : IPowerShellWasmPipelineCommand
                 foreach (var item in PowerShellWasmOutput.Enumerate(value)) await context.ExecutionContext.WriteOutputAsync(item, cancellationToken);
             }
         }
-
-        return;
     }
 
-    private static IEnumerable<object?> GetInputs(PowerShellWasmCommandContext context)
+    private static JsonImportDateKind BindDateKind(PowerShellWasmCommandContext context)
     {
-        if (context.Parameters.TryGetValue("InputObject", out var inputObject))
+        if (!context.Parameters.TryGetValue("DateKind", out var value)) return JsonImportDateKind.Default;
+        const string type = "Microsoft.PowerShell.Commands.JsonDateKind";
+        const string available = "Default, Local, Utc, Offset, String";
+        const string invalidValues = "due to enumeration values that are not valid. Specify one of the following enumeration " +
+            "values and try again. The possible enumeration values are \"Default,Local,Utc,Offset,String\".";
+        value = PowerShellWasmOutput.AsNull(PowerShellWasmNoteProperties.Base(value));
+        if (value is null)
+            throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException",
+                "ParameterBindingFailed", "WriteError", $"Cannot bind parameter 'DateKind' to the target. Exception setting \"DateKind\": " +
+                $"\"Cannot convert null to type \"{type}\" {invalidValues}\"");
+        var text = PowerShellWasmCommandUtilities.ToInvariantString(value);
+        var name = text.Trim();
+        var prefix = $"Cannot bind parameter 'DateKind'. Cannot convert value \"{text}\" to type \"{type}\"";
+        int result = 0;
+        if (int.TryParse(name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numeric))
+            result = numeric;
+        else
         {
-            yield return inputObject;
-            yield break;
-        }
-
-        if (context.PipelineInput.Count > 0)
-        {
-            foreach (var input in PowerShellWasmCommandUtilities.EnumeratePipelineValues(context.PipelineInput))
+            foreach (var piece in name.Split(',', StringSplitOptions.TrimEntries))
             {
-                yield return input;
+                var match = Enum.GetNames<JsonImportDateKind>().FirstOrDefault(n => piece.Length != 0 && n.StartsWith(piece, StringComparison.OrdinalIgnoreCase));
+                if (match is null)
+                {
+                    var reason = value is bool ? $"Invalid cast from 'System.Boolean' to '{type}'."
+                        : piece.Length == 0 ? $"The identifier name  cannot be processed because it is either too similar or identical to the following enumerator names: {available}. Use a more specific identifier name."
+                        : $"Unable to match the identifier name {piece} to a valid enumerator name. Specify one of the following enumerator names and try again:{Environment.NewLine}{available}";
+                    throw Invalid($"{prefix}. Error: \"{reason}\"");
+                }
+                result |= (int)Enum.Parse<JsonImportDateKind>(match);
             }
-
-            yield break;
         }
+        if (result is < 0 or > (int)JsonImportDateKind.String) throw Invalid($"{prefix} {invalidValues}");
+        return (JsonImportDateKind)result;
+        Exception Invalid(string message) => context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType,
+            "ParameterBindingException", "CannotConvertArgumentNoMessage", "InvalidArgument", message);
+    }
 
-        foreach (var argument in context.Arguments)
+    private static bool BindSwitch(PowerShellWasmCommandContext context, string name)
+    {
+        if (!context.Parameters.TryGetValue(name, out var value)) return false;
+        value = PowerShellWasmOutput.AsNull(PowerShellWasmNoteProperties.Base(value));
+        if (value is null) return true;
+        if (value is bool or PowerShellWasmSwitchParameter ||
+            (PowerShellWasmAstExecutor.IsComparisonNumber(value) && value is not System.Numerics.BigInteger))
+            return PowerShellWasmCommandUtilities.ToBoolean(value);
+        var typeName = PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(value) ?? value.GetType().FullName;
+        throw context.ExecutionContext.CreateCmdletException("ConvertFrom-Json", CommandType, "ParameterBindingException",
+            "CannotConvertArgument", "InvalidArgument",
+            $"Cannot convert '{typeName}' to the type 'System.Management.Automation.SwitchParameter' required by parameter '{name}'. ");
+    }
+
+}
+
+internal static class JsonDepthParameter
+{
+    internal static int Bind(PowerShellWasmCommandContext context, string command, string commandType, int defaultDepth, ParameterValidationRule range)
+    {
+        if (!context.Parameters.TryGetValue("Depth", out var value)) return defaultDepth;
+        value = PowerShellWasmOutput.AsNull(PowerShellWasmNoteProperties.Base(value));
+        int? depth = null;
+        if (value is not null)
         {
-            yield return argument;
+            if (value is System.Collections.IList)
+            {
+                const string reason = "Specified method is not supported.";
+                var message = $"Cannot convert '{value.GetType()}' to the type 'System.Int32' required by parameter 'Depth'. {reason}";
+                throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingException",
+                    "CannotConvertArgument", "InvalidArgument", message, new NotSupportedException(reason), "System.NotSupportedException");
+            }
+            try { depth = (int)PowerShellWasmAstExecutor.CastValue("int", value)!; }
+            catch (Exception error) when (error is InvalidOperationException or InvalidCastException or FormatException or OverflowException)
+            {
+                var reason = value is DateTime date
+                    ? $"Cannot convert value \"{date.ToString(CultureInfo.CurrentCulture)}\" to type \"System.Int32\". Error: \"Invalid cast from 'DateTime' to 'Int32'.\""
+                    : PowerShellWasmAstExecutor.PrimitiveCastDiagnostic(value, "System.Int32", error.GetBaseException()).Message;
+                throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingException",
+                    "CannotConvertArgumentNoMessage", "InvalidArgument", $"Cannot bind parameter 'Depth'. {reason}",
+                    new InvalidCastException(reason), PowerShellWasmExceptionTypes.InvalidCast);
+            }
         }
+
+        if (range.Validate(depth) is { } failure)
+            throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingValidationException",
+                "ParameterArgumentValidationError", "InvalidData", $"Cannot validate argument on parameter 'Depth'. {failure}",
+                new InvalidOperationException(failure), "System.Management.Automation.ValidationMetadataException");
+        return depth!.Value;
     }
 }
+
+internal sealed record JsonImportOptions(PowerShellWasmExecutionContext Context, bool AsHashtable, JsonImportDateKind DateKind, int Depth);
 
 internal static class PowerShellWasmJson
 {
@@ -198,10 +345,13 @@ internal static class PowerShellWasmJson
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    public static object? ConvertFromJson(string json)
+    public static object? ConvertFromJson(string json, JsonImportOptions? options = null)
     {
-        using var document = JsonDocument.Parse(json);
-        return ReadJsonValue(document.RootElement);
+        if (options is not null && string.IsNullOrWhiteSpace(json)) return null;
+        var utf8 = Encoding.UTF8.GetBytes(json);
+        using var document = JsonDocument.Parse(utf8.AsMemory(), options is null ? default
+            : new JsonDocumentOptions { MaxDepth = options.Depth, AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+        return ReadJsonValue(document.RootElement, options, utf8);
     }
 
     private static void WriteJsonValue(Utf8JsonWriter writer, object? value, SerializationDepth depth, int currentDepth)
@@ -375,23 +525,97 @@ internal static class PowerShellWasmJson
         writer.WriteEndArray();
     }
 
-    private static object? ReadJsonValue(JsonElement element) =>
-        element.ValueKind switch
-        {
-            JsonValueKind.Object => element.EnumerateObject()
-                .ToDictionary(static item => item.Name, static item => ReadJsonValue(item.Value), StringComparer.OrdinalIgnoreCase),
-            JsonValueKind.Array => element.EnumerateArray().Select(ReadJsonValue).ToArray(),
-            JsonValueKind.String => element.GetString(),
-            JsonValueKind.Number => ReadJsonNumber(element),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Null => null,
-            _ => null
-        };
+    private readonly record struct JsonChild(JsonElement Value, string? Name, int Index);
 
-    private static object ReadJsonNumber(JsonElement element)
+    private static object? ReadJsonValue(JsonElement element, JsonImportOptions? options, byte[] document)
     {
-        if (element.TryGetInt32(out var intValue))
+        // The caller may request any positive Int32 depth. Walk containers on the heap so correctly
+        // bounded documents never exhaust the WebAssembly call stack during object construction.
+        var pending = new Stack<(object Target, IEnumerator<JsonChild> Children)>();
+        var root = ReadNode(element);
+        try
+        {
+            while (pending.TryPeek(out var frame))
+            {
+                if (!frame.Children.MoveNext()) { pending.Pop().Children.Dispose(); continue; }
+                var child = frame.Children.Current;
+                var value = ReadNode(child.Value);
+                if (frame.Target is object?[] array) array[child.Index] = value;
+                else ((System.Collections.IDictionary)frame.Target).Add(child.Name!, value);
+            }
+        }
+        finally
+        {
+            foreach (var frame in pending) frame.Children.Dispose();
+        }
+        return root;
+
+        object? ReadNode(JsonElement node)
+        {
+            object target;
+            switch (node.ValueKind)
+            {
+                case JsonValueKind.Array: target = new object?[node.GetArrayLength()]; break;
+                case JsonValueKind.Object:
+                    target = options is null ? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                        : options.AsHashtable ? new PowerShellWasmOrderedHashtable() : new PowerShellWasmCustomObject();
+                    break;
+                case JsonValueKind.String: return options is null ? node.GetString() : PowerShellWasmJsonDate.Read(node, options.DateKind, document);
+                case JsonValueKind.Number: return ReadJsonNumber(node, options is not null);
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                default: return null;
+            }
+            pending.Push((target, ReadChildren(node, options).GetEnumerator()));
+            return target;
+        }
+    }
+
+    private static IEnumerable<JsonChild> ReadChildren(JsonElement element, JsonImportOptions? options)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            var index = 0;
+            foreach (var item in element.EnumerateArray()) yield return new(item, null, index++);
+            yield break;
+        }
+        // Invoke-RestMethod uses this reader for its existing string-keyed response dictionaries.
+        if (options is null)
+        {
+            foreach (var item in element.EnumerateObject()) yield return new(item.Value, item.Name, 0);
+            yield break;
+        }
+
+        // Newtonsoft's untyped object reader retains just the last occurrence of an exact key, at its
+        // last position. Discard superseded values before validating even their nested properties.
+        // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/JsonObject.cs#L193-L215
+        var properties = element.EnumerateObject().Reverse().DistinctBy(item => item.Name, StringComparer.Ordinal).Reverse();
+        var names = options.AsHashtable ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in properties)
+        {
+            // PSCustomObject property names must be nonempty and unique ignoring case.
+            // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/Microsoft.PowerShell.Commands.Utility/commands/utility/WebCmdlet/JsonObject.cs#L226-L267
+            var name = property.Name;
+            if (names is not null)
+            {
+                if (name.Length == 0)
+                    throw KeyError("EmptyKeyInJsonString", "The provided JSON includes a property whose name is an empty string, " +
+                        "this is only supported using the -AsHashTable switch.");
+                if (names.TryGetValue(name, out var previous))
+                    throw KeyError("KeysWithDifferentCasingInJsonString", "Cannot convert the JSON string because it contains keys " +
+                        $"with different casing. Please use the -AsHashTable switch instead. The key that was attempted to be added to the existing key '{previous}' was '{name}'.");
+                names.Add(name);
+            }
+            yield return new(property.Value, name, 0);
+        }
+
+        Exception KeyError(string id, string message) => options.Context.CreateCmdletException("ConvertFrom-Json",
+            "Microsoft.PowerShell.Commands.ConvertFromJsonCommand", "System.InvalidOperationException", id, "InvalidOperation", message);
+    }
+
+    private static object ReadJsonNumber(JsonElement element, bool nativeIntegerTypes)
+    {
+        if (!nativeIntegerTypes && element.TryGetInt32(out var intValue))
         {
             return intValue;
         }
@@ -401,6 +625,9 @@ internal static class PowerShellWasmJson
             return longValue;
         }
 
+        if (nativeIntegerTypes && System.Numerics.BigInteger.TryParse(element.GetRawText(), NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out var largeInteger))
+            return largeInteger;
         return element.GetDouble();
     }
 }

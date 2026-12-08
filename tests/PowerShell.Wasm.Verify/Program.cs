@@ -515,12 +515,16 @@ try {
 """);
 
     ExpectLines(result, [
+        .. DownloadProgress(20),
         "200",
         "application/json|yes",
         "browser",
+        .. DownloadProgress(21),
         "201",
         "POST:hello:text/plain",
+        .. DownloadProgress(7),
         "404",
+        .. DownloadProgress(7),
         "Invoke-WebRequest failed with HTTP 404 Not Found.",
         "Ada",
         "7",
@@ -528,8 +532,15 @@ try {
         "plain text",
         "irm",
         "missing",
+        .. DownloadProgress(7),
         "Invoke-RestMethod failed with HTTP 404 Not Found."
     ]);
+
+    static string[] DownloadProgress(int bytes) => [
+        $"[Progress] Reading web response stream - Downloaded: 0 Bytes of {bytes} Bytes - 0%",
+        $"[Progress] Reading web response stream - Downloaded: {bytes} Bytes of {bytes} Bytes - 100%",
+        $"[Progress] Reading web response stream - Reading web response stream completed. Bytes downloaded: {bytes} - 100%"
+    ];
 }
 
 static async ValueTask VerifyAzureAuthCommandsAsync()

@@ -81,39 +81,46 @@ internal sealed class PowerShellWasmCommonParameters
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/CommonCommandParameters.cs#L74-L150
     internal PowerShellWasmActionPreference BindActionPreference(string name, object? value, Func<string, string, Exception> error)
     {
-        var invalidValues = "due to enumeration values that are not valid. Specify one of the following enumeration values and try again. " +
-            $"The possible enumeration values are \"{string.Join(",", ActionNames)}\".";
-        Exception SetterError(string reason) => error("ParameterBindingFailed",
-            $"Cannot bind parameter '{name}' to the target. Exception setting \"{name}\": \"{reason}\"");
-        if (value is null) throw SetterError($"Cannot convert null to type \"{ActionPreferenceType}\" {invalidValues}");
-        var preference = value is IList values
-            ? ConvertScalar(string.Join(",", values.Cast<object?>().Select(item => item is string text ? text : ConvertScalar(item).ToString())))
-            : ConvertScalar(value);
+        var preference = BindEnum<PowerShellWasmActionPreference>(name, value, ActionPreferenceType, ActionNames, error);
         if (preference == PowerShellWasmActionPreference.Suspend)
-            throw SetterError("The Suspend ActionPreference value is reserved for future use and is not supported at this time. " +
-                "For more information about preference variables, see the Help topic, \"about_Preference_Variables.\"");
+            throw error("ParameterBindingFailed", $"Cannot bind parameter '{name}' to the target. Exception setting \"{name}\": " +
+                "\"The Suspend ActionPreference value is reserved for future use and is not supported at this time. " +
+                "For more information about preference variables, see the Help topic, \"about_Preference_Variables.\"\"");
         var preferenceName = name == "ErrorAction" ? "ErrorActionPreference" : name[..^"Action".Length] + "Preference";
         _preferenceOverrides[preferenceName] = preference;
         return preference;
 
-        PowerShellWasmActionPreference ConvertScalar(object? item)
+    }
+
+    internal static T BindEnum<T>(string name, object? value, string typeName, string[] names, Func<string, string, Exception> error)
+        where T : struct, Enum
+    {
+        var invalidValues = "due to enumeration values that are not valid. Specify one of the following enumeration values and try again. " +
+            $"The possible enumeration values are \"{string.Join(",", names)}\".";
+        if (value is null) throw error("ParameterBindingFailed", $"Cannot bind parameter '{name}' to the target. Exception setting \"{name}\": " +
+            $"\"Cannot convert null to type \"{typeName}\" {invalidValues}\"");
+        return value is IList values
+            ? ConvertScalar(string.Join(",", values.Cast<object?>().Select(item => item is string text ? text : ConvertScalar(item).ToString())))
+            : ConvertScalar(value);
+
+        T ConvertScalar(object? item)
         {
-            if (item is null) throw error("CannotConvertArgumentNoMessage", $"Cannot bind parameter '{name}'. Cannot convert null to type \"{ActionPreferenceType}\" {invalidValues}");
+            if (item is null) throw error("CannotConvertArgumentNoMessage", $"Cannot bind parameter '{name}'. Cannot convert null to type \"{typeName}\" {invalidValues}");
             var text = Convert.ToString(item, CultureInfo.InvariantCulture) ?? "";
-            var conversion = $"Cannot bind parameter '{name}'. Cannot convert value \"{text}\" to type \"{ActionPreferenceType}\"";
+            var conversion = $"Cannot bind parameter '{name}'. Cannot convert value \"{text}\" to type \"{typeName}\"";
             Exception ConversionError(string detail) => error("CannotConvertArgumentNoMessage", $"{conversion}. Error: \"{detail}\"");
-            if (item is bool) throw ConversionError($"Invalid cast from 'System.Boolean' to '{ActionPreferenceType}'.");
-            if (Enum.TryParse<PowerShellWasmActionPreference>(text, true, out var parsed))
+            if (item is bool) throw ConversionError($"Invalid cast from 'System.Boolean' to '{typeName}'.");
+            if (Enum.TryParse<T>(text, true, out var parsed))
             {
                 if (Enum.IsDefined(parsed)) return parsed;
                 throw error("CannotConvertArgumentNoMessage", $"{conversion} {invalidValues}");
             }
-            var matches = ActionNames.Where(n => n.StartsWith(text, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (matches.Length == 1) return Enum.Parse<PowerShellWasmActionPreference>(matches[0]);
+            var matches = names.Where(n => n.StartsWith(text, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length == 1) return Enum.Parse<T>(matches[0]);
             if (matches.Length > 1) throw ConversionError($"The identifier name {text} cannot be processed because it is either too similar or identical " +
                 $"to the following enumerator names: {string.Join(", ", matches)}. Use a more specific identifier name.");
             throw ConversionError($"Unable to match the identifier name {text} to a valid enumerator name. " +
-                $"Specify one of the following enumerator names and try again:{Environment.NewLine}{string.Join(", ", ActionNames)}");
+                $"Specify one of the following enumerator names and try again:{Environment.NewLine}{string.Join(", ", names)}");
         }
     }
 

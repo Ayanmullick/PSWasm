@@ -479,11 +479,11 @@ function Fail-Status {Write-Error 'function-stop' -ErrorAction Stop;'unexpected'
 try {Fail-Status} catch {"catch=$?"}
 "errors=$($Error.Count-$before)"
 """, [new("Output", "catch=False"), new("Output", "errors=1")], null),
-            ("InformationAction Stop emits information before terminating", """
+            ("InformationAction Stop terminates without displaying the information message", """
 $before=$Error.Count
 try {Write-Information 'stopping-information' -InformationAction Stop} catch {"catch=$?"}
 "after=$?|errors=$($Error.Count-$before)"
-""", [new("Information", "stopping-information"), new("Output", "catch=False"), new("Output", "after=True|errors=1")], null),
+""", [new("Output", "catch=False"), new("Output", "after=True|errors=1")], null),
             ("uncaught stopping commands remain terminating", """
 Write-Error 'uncaught-command-stop' -ErrorAction Stop
 'unexpected'

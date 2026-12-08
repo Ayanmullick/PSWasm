@@ -13,6 +13,28 @@ internal static class PowerShellWasmWildcardPattern
     private enum ElementKind { Literal, Any, Star, Set }
     private readonly record struct Element(ElementKind Kind, char Literal = default, Regex? Set = null);
 
+    // WildcardPattern.ContainsWildcardCharacters skips escaped characters when detecting name patterns.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/regex.cs
+    internal static bool ContainsWildcardCharacters(string pattern)
+    {
+        for (var index = 0; index < pattern.Length; index++)
+        {
+            if (pattern[index] == '`') index++;
+            else if (pattern[index] is '*' or '?' or '[' or ']') return true;
+        }
+        return false;
+    }
+
+    internal static bool MatchesCommandName(string name, string pattern, PowerShellWasmCommandContext context, string commandType)
+    {
+        try { return IsMatch(name, pattern, caseSensitive: false); }
+        catch (InvalidPatternException error)
+        {
+            throw context.ExecutionContext.CreateStatementError("System.Management.Automation.WildcardPatternException",
+                error.Message, $"RuntimeException,Microsoft.PowerShell.Commands.{commandType}");
+        }
+    }
+
     internal static bool IsMatch(string value, string pattern, bool caseSensitive)
     {
         if (pattern == "*") return true;

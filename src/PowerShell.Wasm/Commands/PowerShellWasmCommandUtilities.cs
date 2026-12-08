@@ -2,6 +2,66 @@ using System.Globalization;
 
 namespace PSWasm.Commands;
 
+// Bind the Name argument before the pipeline starts, including for an empty pipeline. Retain the
+// bound names for completion so a supplied collection or enumerator is converted only once.
+internal abstract class NameParameterCommand(string command, bool mandatory = false) : IPowerShellWasmPipelineCommand
+{
+    public virtual IReadOnlyCollection<string> SwitchParameters => [];
+
+    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput)
+    {
+        var names = GetNameArguments(context);
+        var bound = new DelegatePowerShellWasmCommand((invocation, token) => InvokeBoundAsync(invocation, names, token));
+        return new PowerShellWasmBufferedProcessor(bound, context, hasPipelineInput);
+    }
+
+    public ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken token) =>
+        InvokeBoundAsync(context, GetNameArguments(context), token);
+
+    protected abstract ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] names, CancellationToken token);
+
+    // Get-Command/Get-Variable apply ValidateNotNullOrEmpty to Name. The modifying variable cmdlets
+    // use mandatory string[] binding, which distinguishes a null, an empty string, and an empty array.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderBase.cs#L688-L818
+    private string[] GetNameArguments(PowerShellWasmCommandContext context)
+    {
+        var result = new List<string>();
+        var named = context.Parameters.TryGetValue("Name", out var name);
+        if (named) Add(name);
+        // Set-Variable's second positional argument is Value.
+        var positional = command == "Set-Variable" ? context.Arguments.Take(named ? 0 : 1) : context.Arguments;
+        foreach (var argument in positional) Add(argument);
+        return result.ToArray();
+
+        void Add(object? value)
+        {
+            if (PowerShellWasmOutput.AsNull(value) is null) throw InvalidName("Null", "null", scalarNull: true);
+            var start = result.Count;
+            foreach (var item in PowerShellWasmOutput.Enumerate(value))
+            {
+                if (item is null) throw InvalidName("Null", "null");
+                var text = PowerShellWasmCommandUtilities.ToInvariantString(item);
+                if (text.Length == 0) throw InvalidName("EmptyString", "an empty string");
+                result.Add(text);
+            }
+            if (result.Count == start) throw InvalidName("EmptyArray", "an empty array");
+        }
+
+        Exception InvalidName(string kind, string description, bool scalarNull = false)
+        {
+            var commandType = "Microsoft.PowerShell.Commands." + command.Replace("-", "") + "Command";
+            if (mandatory)
+                return context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingValidationException",
+                    "ParameterArgumentValidationError" + kind + "NotAllowed", "InvalidData", $"Cannot bind argument to parameter 'Name' because it is {description}.");
+            var reason = scalarNull ? "The argument is null or empty. Provide an argument that is not null or empty, and then try the command again."
+                : Language.ParameterValidationRule.NullValueMessage;
+            return context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingValidationException",
+                "ParameterArgumentValidationError", "InvalidData", $"Cannot validate argument on parameter 'Name'. {reason}",
+                new InvalidOperationException(reason), "System.Management.Automation.ValidationMetadataException");
+        }
+    }
+}
+
 internal static class PowerShellWasmCommandUtilities
 {
     public static IEnumerable<object?> EnumerateInput(IReadOnlyList<object?> input)

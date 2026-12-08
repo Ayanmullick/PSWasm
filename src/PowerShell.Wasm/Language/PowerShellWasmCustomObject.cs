@@ -8,8 +8,9 @@ namespace PSWasm.Language;
 // Browser-safe adaptation: a distinct case-insensitive property bag with member access, without a dictionary indexer or ETS.
 internal sealed class PowerShellWasmCustomObject : Dictionary<string, object?>, IFormattable
 {
-    public PowerShellWasmCustomObject(IDictionary properties)
-        : base(StringComparer.OrdinalIgnoreCase)
+    public PowerShellWasmCustomObject() : base(StringComparer.OrdinalIgnoreCase) { }
+
+    public PowerShellWasmCustomObject(IDictionary properties) : this()
     {
         foreach (DictionaryEntry entry in properties)
         {

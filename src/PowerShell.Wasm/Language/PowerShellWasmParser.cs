@@ -1653,7 +1653,15 @@ public sealed partial class PowerShellWasmParser
             return false;
         }
 
-        position++;
+        // In command argument mode -as is a parameter. Expression groups keep the infix operator.
+        // ScanParameter preserves the supplied spelling, including punctuation such as "-as+1".
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L3184-L3327
+        if (tokens[position].Kind == PowerShellWasmTokenKind.Ias)
+        {
+            if (!TryReadLiteralParameter(tokens, ref position, out var literal)) return false;
+            parameterName = literal.Text[1..];
+        }
+        else position++;
         if (position >= tokens.Count ||
             tokens[position].Kind == PowerShellWasmTokenKind.Parameter || IsEndOfParameters(tokens[position]) ||
             IsSplatStart(tokens, position) ||
@@ -1727,6 +1735,7 @@ public sealed partial class PowerShellWasmParser
     {
         name = kind switch
         {
+            PowerShellWasmTokenKind.Ias => "As",
             PowerShellWasmTokenKind.Ieq => "EQ",
             PowerShellWasmTokenKind.Ine => "NE",
             PowerShellWasmTokenKind.Ige => "GE",

@@ -1,52 +1,40 @@
+using PSWasm.Language;
+
 namespace PSWasm.Commands;
 
-internal sealed class GetCommandCommand(Func<IEnumerable<string>> getCommandNames) : IPowerShellWasmPipelineCommand
+internal sealed class GetCommandCommand(Func<IEnumerable<string>> getCommandNames) : NameParameterCommand("Get-Command")
 {
-    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    protected override async ValueTask InvokeBoundAsync(PowerShellWasmCommandContext context, string[] patterns, CancellationToken cancellationToken)
     {
-        var patterns = GetPatterns(context).ToArray();
-        var names = getCommandNames()
-            .Where(name => patterns.Length == 0 || patterns.Any(pattern => NameMatches(name, pattern)))
-            .OrderBy(static name => name, StringComparer.OrdinalIgnoreCase);
+        var catalog = getCommandNames().ToArray();
+        var names = new List<string>();
+        if (patterns.Length == 0) names.AddRange(catalog);
 
-        foreach (var name in names)
+        // EndProcessing sorts discovery results only when no name or at least one wildcard was supplied.
+        // Only the already registered browser commands and script functions participate in discovery.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/GetCommandCommand.cs#L481-L488
+        foreach (var pattern in patterns)
+        {
+            var previousCount = names.Count;
+            names.AddRange(catalog.Where(name =>
+                PowerShellWasmWildcardPattern.MatchesCommandName(name, pattern, context, nameof(GetCommandCommand))));
+            if (names.Count == previousCount && !PowerShellWasmWildcardPattern.ContainsWildcardCharacters(pattern))
+            {
+                var message = $"The term '{pattern}' is not recognized as a name of a cmdlet, function, script file, or executable program." +
+                    Environment.NewLine + "Check the spelling of the name, or if a path was included, verify that the path is correct and try again.";
+                await context.ExecutionContext.WriteCommandErrorAsync("CommandNotFoundException,Microsoft.PowerShell.Commands.GetCommandCommand",
+                    "CommandNotFoundException", message, "ObjectNotFound", "Get-Command", pattern, cancellationToken);
+            }
+        }
+
+        var sort = patterns.Length == 0 || patterns.Any(PowerShellWasmWildcardPattern.ContainsWildcardCharacters);
+        foreach (var name in sort ? names.Order(StringComparer.OrdinalIgnoreCase) : names.AsEnumerable())
         {
             cancellationToken.ThrowIfCancellationRequested();
             await context.ExecutionContext.WriteOutputAsync(CreateCommandRecord(name), cancellationToken);
         }
 
         return;
-    }
-
-    private static IEnumerable<string> GetPatterns(PowerShellWasmCommandContext context)
-    {
-        if (context.Parameters.TryGetValue("Name", out var name))
-        {
-            foreach (var pattern in EnumeratePatterns(name))
-            {
-                yield return pattern;
-            }
-        }
-
-        foreach (var argument in context.Arguments)
-        {
-            foreach (var pattern in EnumeratePatterns(argument))
-            {
-                yield return pattern;
-            }
-        }
-    }
-
-    private static IEnumerable<string> EnumeratePatterns(object? value)
-    {
-        foreach (var item in PowerShellWasmCommandUtilities.EnumerateInput([value]))
-        {
-            var pattern = PowerShellWasmCommandUtilities.ToInvariantString(item);
-            if (!string.IsNullOrWhiteSpace(pattern))
-            {
-                yield return pattern;
-            }
-        }
     }
 
     private static Dictionary<string, object?> CreateCommandRecord(string name) =>
@@ -56,55 +44,4 @@ internal sealed class GetCommandCommand(Func<IEnumerable<string>> getCommandName
             ["CommandType"] = "BrowserCommand"
         };
 
-    private static bool NameMatches(string name, string pattern)
-    {
-        if (!pattern.Contains('*', StringComparison.Ordinal) && !pattern.Contains('?', StringComparison.Ordinal))
-        {
-            return name.Equals(pattern, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return MatchWildcard(name, pattern);
-    }
-
-    private static bool MatchWildcard(string name, string pattern)
-    {
-        var nameIndex = 0;
-        var patternIndex = 0;
-        var starIndex = -1;
-        var matchIndex = 0;
-
-        while (nameIndex < name.Length)
-        {
-            if (patternIndex < pattern.Length &&
-                (pattern[patternIndex] == '?' || char.ToUpperInvariant(pattern[patternIndex]) == char.ToUpperInvariant(name[nameIndex])))
-            {
-                nameIndex++;
-                patternIndex++;
-                continue;
-            }
-
-            if (patternIndex < pattern.Length && pattern[patternIndex] == '*')
-            {
-                starIndex = patternIndex++;
-                matchIndex = nameIndex;
-                continue;
-            }
-
-            if (starIndex != -1)
-            {
-                patternIndex = starIndex + 1;
-                nameIndex = ++matchIndex;
-                continue;
-            }
-
-            return false;
-        }
-
-        while (patternIndex < pattern.Length && pattern[patternIndex] == '*')
-        {
-            patternIndex++;
-        }
-
-        return patternIndex == pattern.Length;
-    }
 }

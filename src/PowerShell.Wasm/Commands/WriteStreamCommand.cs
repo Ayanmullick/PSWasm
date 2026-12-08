@@ -19,7 +19,7 @@ internal sealed class WriteStreamCommand(string streamName, params string[] para
             var separator = HostObjectText(context.Parameters.GetValueOrDefault("Separator", " "));
             var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var hostMessage = GetMessage(context, separator, item => FormatHostObject(item, separator, active));
-            await context.ExecutionContext.WriteHostAsync(hostMessage, cancellationToken);
+            await context.ExecutionContext.WriteStreamCoreAsync("Information", hostMessage, cancellationToken, "Write-Host", host: true);
             return;
         }
 
@@ -32,15 +32,21 @@ internal sealed class WriteStreamCommand(string streamName, params string[] para
             data = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(data));
             var tags = context.Parameters.TryGetValue("Tags", out var tagValue)
                 ? PowerShellWasmOutput.Enumerate(tagValue).Select(PowerShellWasmCommandUtilities.ToInvariantString).ToArray() : [];
-            await context.ExecutionContext.WriteStreamAsync(streamName, PowerShellWasmDiagnosticRecord.Information(data, tags), cancellationToken);
+            await context.ExecutionContext.WriteStreamCoreAsync(streamName, PowerShellWasmDiagnosticRecord.Information(data, tags),
+                cancellationToken, "Write-Information");
         }
         else if (streamName.Equals("Progress", StringComparison.OrdinalIgnoreCase))
         {
-            await context.ExecutionContext.WriteStreamAsync(streamName, FormatProgress(context, message), cancellationToken);
+            await context.ExecutionContext.WriteStreamCoreAsync(streamName, FormatProgress(context, message), cancellationToken,
+                "Write-Progress", stopMessage: context.GetString("Activity") ?? message);
+        }
+        else if (streamName == "Error")
+        {
+            await context.ExecutionContext.WriteUserErrorAsync(message, context, cancellationToken);
         }
         else
         {
-            await context.ExecutionContext.WriteStreamAsync(streamName, message, cancellationToken);
+            await context.ExecutionContext.WriteStreamCoreAsync(streamName, message, cancellationToken, "Write-" + streamName);
         }
 
         return;
