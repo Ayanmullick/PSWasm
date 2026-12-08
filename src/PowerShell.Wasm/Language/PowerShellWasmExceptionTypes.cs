@@ -51,6 +51,7 @@ internal static class PowerShellWasmExceptionTypes
         ["System.Management.Automation.ParameterBindingArgumentTransformationException"] = "System.Management.Automation.ParameterBindingException",
         ["System.Management.Automation.ParameterBindingValidationException"] = "System.Management.Automation.ParameterBindingException",
         ["System.Management.Automation.ArgumentTransformationMetadataException"] = "System.Management.Automation.MetadataException",
+        ["System.Management.Automation.ValidationMetadataException"] = "System.Management.Automation.MetadataException",
         ["System.Management.Automation.MetadataException"] = Runtime,
         ["System.Management.Automation.PSArgumentException"] = "System.ArgumentException",
         ["System.Management.Automation.PSInvalidOperationException"] = "System.InvalidOperationException"
@@ -157,6 +158,11 @@ internal static class PowerShellWasmExceptionTypes
         var info = Describe(error);
         return info.ExposeInner ? info.Inner! : info.Wrapper;
     }
+
+    // A validator can throw either a language error or an actual allowlisted CLR exception.
+    internal static string ValidationCauseType(Exception error) =>
+        !Classifications.TryGetValue(error, out _) && error.GetType().FullName is { } name && Parents.ContainsKey(name)
+            ? name : DisplayType(error);
 
     internal static bool ReplacesCatchDescriptor(Exception error) => Describe(error) is { Inner: not null, InnerAfterWrapper: false, ExposeInner: false };
 

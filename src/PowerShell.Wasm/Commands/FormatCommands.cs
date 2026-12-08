@@ -113,6 +113,13 @@ internal static class FormatCommandUtilities
 
     public static IReadOnlyList<string> GetPropertyNames(object? item)
     {
+        if (item is Language.PowerShellWasmNoteProperties view)
+        {
+            if (view.Value is System.Collections.Hashtable) return GetPropertyNames(view.Value);
+            var adapted = PowerShellWasmCommandUtilities.GetAdaptedPropertyNames(view.Value)
+                .Where(name => PowerShellWasmCommandUtilities.TryGetAdaptedProperty(view.Value, name, out _));
+            return view.Notes.Keys.Concat(adapted).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
         if (item is System.Collections.DictionaryEntry) return ["Name", "Value"];
 
         if (item is IReadOnlyDictionary<string, object?> readOnlyDictionary)

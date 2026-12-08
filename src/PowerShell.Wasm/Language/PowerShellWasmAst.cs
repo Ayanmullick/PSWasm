@@ -133,6 +133,8 @@ public sealed record ParameterDeclarationAst(
 {
     // Keep the original constructor/deconstruction and primary TypeName authoritative for AST consumers.
     public IReadOnlyList<string> AdditionalTypeNames { get; init; } = [];
+    internal IReadOnlyList<ParameterValidationRule> ValidationRules { get; init; } =
+        ValidateSet.Count == 0 ? [] : [new ParameterSetValidation(ValidateSet)];
     public bool ValueFromPipeline { get; init; }
     public bool ValueFromPipelineByPropertyName { get; init; }
     public bool ValueFromRemainingArguments => RemainingArgumentsOption == true;
@@ -297,7 +299,10 @@ public sealed record ScriptExpressionAst(ScriptAst Script) : ExpressionAst;
 
 public sealed record TypeLiteralExpressionAst(string TypeName) : ExpressionAst;
 
-public sealed record CastExpressionAst(string TypeName, ExpressionAst Operand) : ExpressionAst;
+public sealed record CastExpressionAst(string TypeName, ExpressionAst Operand) : ExpressionAst
+{
+    internal ParameterValidationRule? Validation { get; init; }
+}
 
 public sealed record MemberAccessExpressionAst(ExpressionAst Target, string MemberName) : ExpressionAst;
 

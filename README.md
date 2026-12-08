@@ -67,7 +67,7 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 PSWasm targets the latest PowerShell LTS for its browser-safe language features. For example, `'C'..'A'` produces the characters C, B, A. If a hashtable has a key named `Count`, `$map.Count` reads that key and `$map.psbase.Count` gives the number of entries. See [Language Support](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support) for the supported semantics and [Language parity](tests/LanguageParity/README.md) to compare native, managed, and WebAssembly results.
 
-Use static parameter sets when a browser function accepts alternative inputs, such as a page number or title. The BrowserHost command-status example selects a set and handles an invalid value supplied in a splat. [Example source](samples/BrowserHost/wwwroot/index.html) · [Parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations).
+Use static parameter sets when a browser function accepts a page number or a title. In the BrowserHost example, `[ValidateRange(1,100)][int]$Number` accepts the text `'12'` in a splat and rejects page `101` before the function body runs. [Example source](samples/BrowserHost/wwwroot/index.html) · [Parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations).
 
 The runtime includes PowerShell-style variables, arrays, hashtables, objects, operators, functions, control flow, [splatting and argument forwarding](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#splatting), pipelines, and a limited set of .NET helpers. You can send errors down the pipeline with `2>&1` or suppress their output with `2>$null`. See [output streams and redirection](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#write-commands-and-streams). Browser commands cover JSON/CSV/HTML conversion, DOM events and storage, HTTP requests, and optional Azure authentication.
 
@@ -99,7 +99,7 @@ Use `$Rows.Name` or `('one','two').ToUpperInvariant()` to access members across 
 
 Use `.ForEach()` to transform items or access their members, and `.Where()` to filter, limit, or split a collection. See [collection iteration and filtering](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#collection-iteration-and-filtering) for overloads, modes, and result shape.
 
-Use `Select-Object -First` to stop a pipeline after the requested input, or add `-Wait` to consume the remaining input. See [object pipeline commands](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#object-pipeline-commands) for selection and completion behavior.
+Use `Select-Object -First` to stop a pipeline after the requested input, or add `-Wait` to consume the remaining input. To list a group's members with the team name attached to each one, use `Select-Object -ExpandProperty Members -Property Team`. See [object pipeline commands](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#object-pipeline-commands).
 
 Use `$_` or `$PSItem` for the current item in pipeline callbacks; `param($Item)` does not receive that item implicitly. See [callback parameters, input, and scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#pipeline-callback-scope).
 

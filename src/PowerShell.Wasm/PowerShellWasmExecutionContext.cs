@@ -14,9 +14,11 @@ public sealed class PowerShellWasmExecutionContext
     private readonly Dictionary<int, Dictionary<string, object?>> _domSessions = [];
     private readonly List<object?> _errors = [];
     private readonly List<object?> _output = [];
+    private readonly List<PipelineVariable> _pipelineVariables = [];
     private OutputPort? _outputPort;
     private DiagnosticObserver? _diagnosticObserver;
     private VariableFrame? _scriptCallerFrame;
+    private PowerShellWasmAstExecutor? _scriptValidator;
     private int _nextDomSessionId = 1;
     private int _nextDomEventRegistrationId = 1;
     private bool _lastCommandSucceeded = true;
@@ -148,6 +150,12 @@ public sealed class PowerShellWasmExecutionContext
         return false;
     }
 
+    internal bool HasParameterVariable(string name)
+    {
+        var target = ResolveVariableAssignment(_frame, name);
+        return !target.ReplacePrivate && target.Frame.Values.ContainsKey(target.Name);
+    }
+
     internal Dictionary<string, object?> NewDomSession(string? name, string? target)
     {
         var id = _nextDomSessionId++;
@@ -183,6 +191,12 @@ public sealed class PowerShellWasmExecutionContext
         SetFrameVariable(_frame, name, value, scope, commandWrite: true);
     }
 
+    public async ValueTask SetVariableAsync(string name, object? value, string? scope = null, CancellationToken cancellationToken = default)
+    {
+        if (scope is null && name.StartsWith("env:", StringComparison.OrdinalIgnoreCase)) { SetVariable(name, value); return; }
+        await SetFrameVariableAsync(_frame, name, value, scope, commandWrite: true, cancellationToken);
+    }
+
     // Set-Variable creates a PSVariable when its literal Name does not match an existing entry. A qualifier can
     // then select an existing slot, replacing that slot's attributes and options instead of assigning its value.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/SessionStateScope.cs#L430-L490
@@ -205,6 +219,12 @@ public sealed class PowerShellWasmExecutionContext
         return SetFrameVariable(_frame, name, value);
     }
 
+    internal ValueTask<object?> AssignVariableAsync(string name, object? value, CancellationToken token)
+    {
+        if (name.StartsWith("env:", StringComparison.OrdinalIgnoreCase)) return ValueTask.FromResult(AssignVariable(name, value));
+        return SetFrameVariableAsync(_frame, name, value, token: token);
+    }
+
     public void ClearVariable(string name, string? scope = null)
     {
         AssertWritableVariable(name);
@@ -215,6 +235,12 @@ public sealed class PowerShellWasmExecutionContext
         }
 
         SetFrameVariable(_frame, name, null, scope);
+    }
+
+    public async ValueTask ClearVariableAsync(string name, string? scope = null, CancellationToken cancellationToken = default)
+    {
+        if (scope is null && name.StartsWith("env:", StringComparison.OrdinalIgnoreCase)) { ClearVariable(name); return; }
+        await SetFrameVariableAsync(_frame, name, null, scope, token: cancellationToken);
     }
 
     public void RemoveVariable(string name, string? scope = null)
@@ -230,6 +256,12 @@ public sealed class PowerShellWasmExecutionContext
 
         name = UnaliasVariableName(name);
         var frame = GetAssignmentFrame(GetScopeStart(_frame, scope ?? "local"), name);
+        RemoveFrameVariable(frame, name);
+    }
+
+    private void RemoveFrameVariable(VariableFrame frame, string name)
+    {
+        foreach (var variable in _pipelineVariables) variable.Detach(frame, name);
         frame.Values.Remove(name);
         frame.Constraints.Remove(name);
         frame.PrivateNames.Remove(name);
@@ -244,7 +276,8 @@ public sealed class PowerShellWasmExecutionContext
 
     // Type-constrained assignments replace attributes only after successful conversion; ordinary writes reuse them.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/VariableOps.cs#L17-L120
-    internal object? SetTypedVariable(string name, object? value, IReadOnlyList<string> typeNames, bool useVariableAttributes)
+    internal async ValueTask<object?> SetTypedVariableAsync(string name, object? value, IReadOnlyList<CastExpressionAst> attributes,
+        bool useVariableAttributes, CancellationToken token)
     {
         var target = ResolveVariableAssignment(_frame, name);
         var frame = target.Frame;
@@ -256,18 +289,19 @@ public sealed class PowerShellWasmExecutionContext
             StoreVariable(target, value);
             return value;
         }
-        var constraint = new VariableConstraint(typeNames, []);
-        try { value = constraint.Convert(value, this); }
-        catch (Exception failure) when (useVariableAttributes &&
-            failure is InvalidOperationException or InvalidCastException or FormatException or OverflowException or ArgumentException)
+        var constraint = VariableConstraint.FromAttributes(attributes);
+        if (constraint.ValidationRules.Count > 0 && (target.ReplacePrivate || !frame.Values.ContainsKey(name)))
         {
-            const string type = "ArgumentTransformationMetadataException";
-            var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, failure.Message,
-                failure, PowerShellWasmExceptionTypes.InvalidCast);
-            CreateErrorRecord(error, type, "RuntimeException");
-            error.Data[StatementErrorDataKey] = true;
-            throw error;
+            // AttributeCollection adds attributes from the innermost outward on a newly created PSVariable.
+            // Existing variables transform first, then validate, when replacing or reusing their attributes.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/VariableOps.cs
+            foreach (var attribute in attributes.Reverse())
+            {
+                if (attribute.Validation is { } validator) await ValidateVariableAsync(name, value, value, validator, addingAttribute: true, token);
+                else value = TransformVariableValue(attribute.TypeName, value);
+            }
         }
+        else value = await constraint.ConvertAsync(value, this, name, token);
         // A parenthesized variable uses VariableOps even when its storage is a local tuple field. Transform the
         // incoming value first, then write an existing field in its declared type. A new PSVariable with attributes
         // cannot replace a reserved tuple field; the native error terminates this statement.
@@ -347,12 +381,7 @@ public sealed class PowerShellWasmExecutionContext
         return new ActionScope(() =>
         {
             if (hadLocal) local.Constraints.Remove(target.Name);
-            else
-            {
-                target.Frame.Values.Remove(target.Name);
-                target.Frame.Constraints.Remove(target.Name);
-                target.Frame.PrivateNames.Remove(target.Name);
-            }
+            else RemoveFrameVariable(target.Frame, target.Name);
         });
     }
 
@@ -460,20 +489,11 @@ public sealed class PowerShellWasmExecutionContext
             // Native typed catches can expose the inner exception while $Error retains its wrapper.
             // Bare rethrow uses _currentException; explicit throw of this record uses the selected inner identity.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ErrorPackage.cs#L1391-L1407
-            var descriptors = _caughtDescriptors.GetOrCreateValue(error);
-            if (!descriptors.TryGetValue(selectedType, out var descriptor))
-            {
-                descriptor = new(StringComparer.OrdinalIgnoreCase)
-                {
-                    ["Message"] = error.InnerException?.Message ?? error.Message, ["TypeName"] = selectedType.Split('.').Last()
-                };
-                descriptors.Add(selectedType, descriptor);
-                PowerShellWasmExceptionTypes.RegisterDescriptor(descriptor, selectedType);
-                _errorExceptions.Add(descriptor, new(error, descriptor, IsException: true,
-                    ThrowId: Convert.ToString(descriptor["Message"], CultureInfo.InvariantCulture), SelectedType: selectedType,
-                    Descriptor: descriptor, Message: error.InnerException?.Message ?? error.Message));
-            }
+            var descriptor = GetCaughtDescriptor(error, selectedType);
             record["Exception"] = descriptor;
+            if (record.TryGetValue("CategoryInfo", out var info) && info is Dictionary<string, object?> category)
+                record["CategoryInfo"] = new Dictionary<string, object?>(category, StringComparer.OrdinalIgnoreCase)
+                    { ["Reason"] = descriptor["TypeName"] };
             identity = _errorExceptions.GetValue(descriptor, _ => throw new InvalidOperationException("Missing exception identity."));
         }
         _errorExceptions.Add(record, identity with { Error = error, IsException = false });
@@ -583,9 +603,24 @@ public sealed class PowerShellWasmExecutionContext
     }
 
     internal ValueTask WritePipelineBindingErrorAsync(string id, string type, string message, object? input, CancellationToken token,
-        bool scriptParameter = false) => WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input, scriptParameter), token);
+        bool scriptParameter = false, Exception? sourceError = null) =>
+        WriteStreamAsync("Error", new PipelineBindingError(id, type, message, input, scriptParameter, sourceError), token);
 
-    private sealed record PipelineBindingError(string Id, string Type, string Message, object? Input, bool ScriptParameter)
+    internal ValueTask WriteCommandErrorAsync(string id, string type, string message, string category, string activity,
+        object? target, CancellationToken token)
+    {
+        var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, message);
+        var record = CreateErrorRecord(error, type, id, message);
+        record["TargetObject"] = target;
+        record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Category"] = category, ["Activity"] = activity, ["Reason"] = type,
+            ["TargetName"] = PowerShellWasmAstExecutor.ToInvariantString(target), ["TargetType"] = target is null ? "" : "PSObject"
+        };
+        return WritePipelineBindingErrorAsync(id, type, message, target, token, sourceError: error);
+    }
+
+    private sealed record PipelineBindingError(string Id, string Type, string Message, object? Input, bool ScriptParameter, Exception? SourceError)
     {
         public override string ToString() => Message;
     }
@@ -682,6 +717,15 @@ public sealed class PowerShellWasmExecutionContext
 
     private const string StatementErrorDataKey = "PSWasm.StatementError";
 
+    internal static void QualifyVariableCommandError(Exception error, string command)
+    {
+        if (error.Data[ErrorRecordDataKey] is IDictionary<string, object?> record &&
+            record.TryGetValue("FullyQualifiedErrorId", out var id) && id is "ValidateSetFailure" or "RuntimeException" &&
+            PowerShellWasmExceptionTypes.DisplayType(error) is "System.Management.Automation.ValidationMetadataException"
+                or "System.Management.Automation.ArgumentTransformationMetadataException")
+            record["FullyQualifiedErrorId"] = $"{id},Microsoft.PowerShell.Commands.{command}";
+    }
+
     // CheckActionPreference sets error history and $? before applying the preference at the statement boundary.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L1704-L1799
     internal InvalidOperationException CreateStatementError(string typeName, string message, string errorId,
@@ -694,6 +738,57 @@ public sealed class PowerShellWasmExecutionContext
         var record = CreateErrorRecord(error, shortName, errorId, throwId);
         if (targetObject is not null) record["TargetObject"] = targetObject;
         error.Data[StatementErrorDataKey] = true;
+        return error;
+    }
+
+    private Dictionary<string, object?> GetCaughtDescriptor(Exception error, string type, string? message = null)
+    {
+        var descriptors = _caughtDescriptors.GetOrCreateValue(error);
+        if (descriptors.TryGetValue(type, out var existing)) return existing;
+        var text = message ?? error.InnerException?.Message ?? error.Message;
+        var descriptor = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            { ["Message"] = text, ["TypeName"] = type.Split('.').Last() };
+        descriptors.Add(type, descriptor);
+        PowerShellWasmExceptionTypes.RegisterDescriptor(descriptor, type);
+        _errorExceptions.Add(descriptor, new(error, descriptor, IsException: true, ThrowId: text,
+            SelectedType: type, Descriptor: descriptor, Message: text));
+        return descriptor;
+    }
+
+    internal InvalidOperationException CreateCmdletException(string command, string commandType, string type, string id,
+        string category, string message, Exception? inner = null, string? innerType = null, bool stopScript = false)
+    {
+        var qualifiedId = id + "," + commandType;
+        var error = PowerShellWasmExceptionTypes.Create("System.Management.Automation." + type, message, inner, innerType);
+        var record = CreateErrorRecord(error, type, qualifiedId, qualifiedId);
+        record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Category"] = category, ["Activity"] = command, ["Reason"] = type, ["TargetName"] = "", ["TargetType"] = ""
+        };
+        if (innerType is not null)
+            ((Dictionary<string, object?>)record["Exception"]!)["InnerException"] = GetCaughtDescriptor(error, innerType);
+        if (!stopScript) error.Data[StatementErrorDataKey] = true;
+        return error;
+    }
+
+    // ParameterBinderBase wraps the validator exception. The original remains available to a typed catch,
+    // and pipeline binding supplies the input record as TargetObject.
+    // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/System.Management.Automation/engine/ParameterBinderBase.cs
+    internal InvalidOperationException CreateValidationBindingError(string? command, string message, Exception cause, object? target)
+    {
+        var id = command is null or "&" ? "ParameterArgumentValidationError" : "ParameterArgumentValidationError," + command;
+        var causeType = PowerShellWasmExceptionTypes.ValidationCauseType(cause);
+        var error = CreateStatementError("System.Management.Automation.ParameterBindingValidationException", message, id,
+            cause, causeType, target);
+        var record = (PowerShellWasmDiagnosticRecord)error.Data[ErrorRecordDataKey]!;
+        var descriptor = (Dictionary<string, object?>)record["Exception"]!;
+        descriptor["InnerException"] = GetCaughtDescriptor(error, causeType);
+        record["CategoryInfo"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Category"] = "InvalidData", ["Reason"] = "ParameterBindingValidationException", ["Activity"] = command ?? "",
+            ["TargetName"] = PowerShellWasmAstExecutor.ToInvariantString(target),
+            ["TargetType"] = target is null ? "" : PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(target)?.Split('.').Last()
+        };
         return error;
     }
 
@@ -915,6 +1010,11 @@ public sealed class PowerShellWasmExecutionContext
         MarkPipelineFailed();
         var message = Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
         var binding = value as PipelineBindingError;
+        if (binding?.SourceError?.Data[ErrorRecordDataKey] is PowerShellWasmDiagnosticRecord boundRecord)
+        {
+            PushErrorRecord(boundRecord, null, binding.ScriptParameter);
+            return boundRecord;
+        }
         var error = PowerShellWasmExceptionTypes.Create(binding is null ? PowerShellWasmExceptionTypes.WriteError
             : "System.Management.Automation." + binding.Type, message);
         var record = CreateErrorRecord(error, binding?.Type ?? "WriteErrorException", binding?.Id ?? "PSWasm.WriteError", message);
@@ -1031,10 +1131,51 @@ public sealed class PowerShellWasmExecutionContext
             observer.Observe(stream, value);
     }
 
-    internal void SetVariable(Activation activation, string name, object? value)
+    internal ValueTask<object?> SetCaptureVariableAsync(Activation caller, string name, System.Collections.IList values, CancellationToken token) =>
+        SetFrameVariableAsync(caller.Frame, name, values, token: token);
+
+    // PipelineVariable installs a new PSVariable. Existing dynamic slots lose their attributes and end
+    // empty, whereas newly introduced slots are removed, revealing any variable in the parent scope.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L968-L1015
+    internal PipelineVariable OpenPipelineVariable(Activation caller, string name)
     {
-        AssertWritableVariable(name);
-        SetFrameVariable(activation.Frame, name, value);
+        var target = ResolveVariableAssignment(caller.Frame, name);
+        var existed = !target.ReplacePrivate && target.Frame.Values.ContainsKey(target.Name);
+        SetNewVariable(name, null, null);
+        var variable = new PipelineVariable(this, target.Frame, target.Name, existed);
+        _pipelineVariables.Add(variable);
+        return variable;
+    }
+
+    // Pipe keeps the PSVariable itself. Removing its name and creating a replacement during the pipeline
+    // detaches the old slot. Later output updates that detached PSVariable without touching the replacement.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/Pipe.cs#L258-L287
+    internal sealed class PipelineVariable(PowerShellWasmExecutionContext context, VariableFrame frame, string name, bool existed)
+        : IAsyncDisposable
+    {
+        private bool _attached = true;
+
+        internal void Detach(VariableFrame owner, string removed)
+        {
+            if (ReferenceEquals(frame, owner) && name.Equals(removed, StringComparison.OrdinalIgnoreCase)) _attached = false;
+        }
+
+        internal async ValueTask WriteAsync(object? value, CancellationToken token)
+        {
+            if (_attached) await context.SetFrameVariableAsync(frame, name, value, token: token);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            context._pipelineVariables.Remove(this);
+            try { await WriteAsync(null, CancellationToken.None); }
+            catch (Exception error) when (error is InvalidOperationException or FormatException or InvalidCastException)
+            {
+                // Teardown silently leaves a slot whose newly installed constraints reject the null reset.
+                return;
+            }
+            if (!existed) context.RemoveFrameVariable(frame, name);
+        }
     }
 
     private IDisposable PushVariableFrame(IReadOnlyDictionary<string, object?> variables, bool isOverlay,
@@ -1133,6 +1274,10 @@ public sealed class PowerShellWasmExecutionContext
         name.Equals("PSItem", StringComparison.OrdinalIgnoreCase) ? "_" : name;
 
     private object? SetFrameVariable(VariableFrame frame, string name, object? value, string? scope = null, bool commandWrite = false)
+        => SetFrameVariableAsync(frame, name, value, scope, commandWrite).GetAwaiter().GetResult();
+
+    private async ValueTask<object?> SetFrameVariableAsync(VariableFrame frame, string name, object? value, string? scope = null,
+        bool commandWrite = false, CancellationToken? token = null)
     {
         var target = ResolveVariableAssignment(frame, name, scope);
         (frame, name) = (target.Frame, target.Name);
@@ -1146,7 +1291,7 @@ public sealed class PowerShellWasmExecutionContext
         }
         var originalValue = value;
         if (!target.ReplacePrivate && frame.Constraints.TryGetValue(name, out var constraint))
-            value = constraint.Convert(value, this);
+            value = await constraint.ConvertAsync(value, this, name, token);
         StoreVariable(target, value, commandWrite && scope is null);
         return originalValue;
     }
@@ -1170,6 +1315,7 @@ public sealed class PowerShellWasmExecutionContext
     private static string FormatOutput(object? value) =>
         value switch
         {
+            PowerShellWasmNoteProperties view => FormatOutput(view.Value),
             null => string.Empty,
             PowerShellWasmPipelineValue pipelineValue => FormatOutput(pipelineValue.Value),
             PowerShellWasmStreamRecord stream => FormatOutput(stream.Value),
@@ -1234,16 +1380,78 @@ public sealed class PowerShellWasmExecutionContext
         internal HashSet<string> PrivateFunctionNames { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
-    internal sealed record VariableConstraint(IReadOnlyList<string> TypeNames, IReadOnlyList<string> ValidValues)
+    private object? TransformVariableValue(string typeName, object? value)
+    {
+        try
+        {
+            return CompleteStringConversion(typeName, PowerShellWasmAstExecutor.ConvertConstrainedValue(typeName, value, OutputFieldSeparator));
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or InvalidCastException or FormatException or OverflowException or ArgumentException)
+        {
+            var cause = failure.GetBaseException();
+            var message = failure.Message;
+            if (cause is FormatException or OverflowException && PowerShellWasmDotNetBridge.TryResolveTypeName(typeName, out var fullName) &&
+                PowerShellWasmAstExecutor.NormalizeCastTypeName(typeName) is "sbyte" or "byte" or "short" or "ushort" or
+                    "int" or "uint" or "long" or "ulong" or "float" or "double" or "decimal" or "bigint")
+                message = PowerShellWasmAstExecutor.PrimitiveCastDiagnostic(value, fullName, cause).Message;
+            var error = CreateStatementError("System.Management.Automation.ArgumentTransformationMetadataException", message,
+                "RuntimeException", failure, PowerShellWasmExceptionTypes.InvalidCast);
+            var record = (PowerShellWasmDiagnosticRecord)error.Data[ErrorRecordDataKey]!;
+            var descriptor = (Dictionary<string, object?>)record["Exception"]!;
+            descriptor["InnerException"] = GetCaughtDescriptor(error, PowerShellWasmExceptionTypes.InvalidCast, message);
+            throw error;
+        }
+    }
+
+    internal IDisposable WithScriptValidator(PowerShellWasmAstExecutor executor)
+    {
+        var previous = _scriptValidator;
+        _scriptValidator = executor;
+        return new ActionScope(() => _scriptValidator = previous);
+    }
+
+    internal async ValueTask ValidateVariableAsync(string name, object? value, object? original, ParameterValidationRule validator,
+        bool addingAttribute, CancellationToken? token)
+    {
+        if (validator is InvalidParameterValidation { Error: var error })
+            throw CreateStatementError("System.Management.Automation." + error.Type, error.Message, error.Id);
+        string? failure;
+        if (validator is ParameterScriptValidation)
+        {
+            if (token is null || _scriptValidator is null)
+                throw new InvalidOperationException("A variable with ValidateScript requires an asynchronous variable write during script execution.");
+            failure = await _scriptValidator.CheckValidationAsync(validator, value, token.Value);
+        }
+        else failure = validator.Validate(value);
+        if (failure is null) return;
+        var display = PowerShellWasmOutput.AsNull(original) switch
+        {
+            null => addingAttribute ? "" : "$null",
+            PowerShellWasmCustomObject record => record.ToString(null, CultureInfo.CurrentCulture),
+            var item => item.ToString()
+        };
+        var message = addingAttribute
+            ? $"The attribute cannot be added because variable {name} with value {display} would no longer be valid."
+            : $"The variable cannot be validated because the value {display} is not a valid value for the {name} variable.";
+        throw CreateStatementError("System.Management.Automation.ValidationMetadataException", message, "ValidateSetFailure");
+    }
+
+    internal sealed record VariableConstraint(IReadOnlyList<string> TypeNames, IReadOnlyList<ParameterValidationRule> ValidationRules)
     {
         internal static VariableConstraint ForParameter(ParameterDeclarationAst parameter) =>
-            new(parameter.GetTypeNames().ToArray(), parameter.ValidateSet);
+            new(parameter.GetTypeNames().ToArray(), parameter.ValidationRules);
 
-        internal object? Convert(object? value, PowerShellWasmExecutionContext context)
+        internal static VariableConstraint FromAttributes(IReadOnlyList<CastExpressionAst> attributes) => new(
+            attributes.Where(attribute => attribute.Validation is null).Select(attribute => attribute.TypeName).ToArray(),
+            attributes.Reverse().Select(attribute => attribute.Validation).OfType<ParameterValidationRule>().ToArray());
+
+        internal async ValueTask<object?> ConvertAsync(object? value, PowerShellWasmExecutionContext context, string name, CancellationToken? token)
         {
+            var original = value;
             foreach (var typeName in TypeNames.Reverse())
-                value = context.CompleteStringConversion(typeName, PowerShellWasmAstExecutor.ConvertConstrainedValue(typeName, value, context.OutputFieldSeparator));
-            PowerShellWasmAstExecutor.ValidateConstrainedValue(ValidValues, value);
+                value = context.TransformVariableValue(typeName, value);
+            foreach (var validator in ValidationRules)
+                await context.ValidateVariableAsync(name, value, original, validator, addingAttribute: false, token);
             return value;
         }
     }

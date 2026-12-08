@@ -134,6 +134,7 @@ public sealed class PowerShellWasmRuntime
         _executionContext.ClearOutput();
         var ast = Parse(script);
         var executor = new PowerShellWasmAstExecutor(_executionContext, _commands);
+        using var validation = _executionContext.WithScriptValidator(executor);
         await executor.ExecuteAsync(ast, cancellationToken);
         return new PowerShellWasmResult([.. _executionContext.Records]);
     }

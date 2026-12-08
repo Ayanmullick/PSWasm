@@ -42,7 +42,7 @@ internal sealed class GetVariableCommand : IPowerShellWasmPipelineCommand
 
 internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
 {
-    public ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
         var names = GetNames(context).ToArray();
         if (names.Length == 0)
@@ -64,10 +64,10 @@ internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
             }
 
             // Matched variable names are literal; only a new unscoped name can contain a scope qualifier.
-            foreach (var match in matches) context.ExecutionContext.SetVariable(match, value, scope ?? "local");
+            foreach (var match in matches)
+                await VariableCommandUtilities.CompleteWriteAsync(
+                    context.ExecutionContext.SetVariableAsync(match, value, scope ?? "local", cancellationToken), nameof(SetVariableCommand));
         }
-
-        return ValueTask.CompletedTask;
     }
 
     private static IEnumerable<string> GetNames(PowerShellWasmCommandContext context)
@@ -94,7 +94,7 @@ internal sealed class SetVariableCommand : IPowerShellWasmPipelineCommand
 
 internal sealed class ClearVariableCommand : IPowerShellWasmPipelineCommand
 {
-    public ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
+    public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
         var names = VariableCommandUtilities.GetNames(context).ToArray();
         if (names.Length == 0)
@@ -107,10 +107,9 @@ internal sealed class ClearVariableCommand : IPowerShellWasmPipelineCommand
         foreach (var name in VariableCommandUtilities.ResolveNames(context, names, variables))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            context.ExecutionContext.ClearVariable(name, scope);
+            await VariableCommandUtilities.CompleteWriteAsync(
+                context.ExecutionContext.ClearVariableAsync(name, scope, cancellationToken), nameof(ClearVariableCommand));
         }
-
-        return ValueTask.CompletedTask;
     }
 }
 
@@ -138,6 +137,16 @@ internal sealed class RemoveVariableCommand : IPowerShellWasmPipelineCommand
 
 internal static class VariableCommandUtilities
 {
+    internal static async ValueTask CompleteWriteAsync(ValueTask write, string command)
+    {
+        try { await write; }
+        catch (Exception error)
+        {
+            PowerShellWasmExecutionContext.QualifyVariableCommandError(error, command);
+            throw;
+        }
+    }
+
     // Behavioral guidance: variable cmdlets select an exact -Scope view; only unscoped Get/Clear search parents.
     // Removal defaults to local. Names are matched literally within that view before wildcard expansion.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Var.cs#L148-L160

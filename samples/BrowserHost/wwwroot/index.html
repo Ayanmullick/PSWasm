@@ -424,7 +424,7 @@ catch { "Caught: $($_.Exception.Message)" }
 "Literal automatic variable: `$?"
 function Read-Page {
     [CmdletBinding(DefaultParameterSetName='ByNumber')]
-    param([Parameter(Mandatory, ParameterSetName='ByNumber')][int]$Number,
+    param([Parameter(Mandatory, ParameterSetName='ByNumber')][ValidateRange(1,100)][int]$Number,
           [Parameter(Mandatory, ParameterSetName='ByTitle')][string]$Title)
     if ($PSCmdlet.ParameterSetName -eq 'ByTitle') { "Page title: $Title" } else { "Page number: $Number" }
 }
@@ -432,6 +432,11 @@ Read-Page -Title 'Contents'
 $PageInput = @{ Number = 'draft' }
 try { Read-Page @PageInput }
 catch { "Invalid page input ($($_.FullyQualifiedErrorId))" }
+$PageInput.Number = '12'
+Read-Page @PageInput
+$PageInput.Number = 101
+try { Read-Page @PageInput }
+catch { "Page outside 1–100 ($($_.FullyQualifiedErrorId))" }
   </script>
           </article>
           <article class="example">
@@ -700,7 +705,7 @@ try {
       <details id="pipelines-and-data">
         <summary><strong>Pipelines and data</strong><span class="summary-hint">Filtering, JSON, CSV, formatting, sorting, and grouping</span></summary>
         <div class="group-content">
-          <article class="example">
+          <article class="example" id="filtering-and-projection">
             <h3>Filtering and projection</h3>
             <p class="example-note">Pipeline callbacks use $_ for the current item; param defaults are evaluated for each item.</p>
             <script type="pwsh">
@@ -717,6 +722,9 @@ try {
     Select-Object @{Name='Label';Expression={$_.Name.ToUpperInvariant()}},@{Name='Next';Expression={$_.Value + 1}} |
     ConvertTo-Json -Compress
 @(@{Name='one'; Value=1}, @{Name='two'; Value=2}) | Select-Object N* | ConvertTo-Json -Compress
+$group = [pscustomobject]@{ Team = 'Design'; Members = @([pscustomobject]@{ Name = 'Lee' }, [pscustomobject]@{ Name = 'Sam' }) }
+$group | Select-Object -ExpandProperty Members -Property Team |
+    ForEach-Object { "$($_.Name) ($($_.Team))" }
   </script>
           </article>
           <article class="example" id="pipeline-selection">
@@ -731,10 +739,11 @@ $waitSelected = @(1..5 | ForEach-Object { $selectionState.Produced++; $_ } | Sel
 "Wait: $($waitSelected -join ','); produced: $($selectionState.Produced)"
   </script>
           </article>
-          <article class="example">
+          <article class="example" id="json-and-csv">
             <h3>JSON and CSV</h3>
             <script type="pwsh">
 @{Name='browser'; Value=42} | ConvertTo-Json -Compress
+[ordered]@{ Item='Notebook'; Quantities=@(2,4); Available=$true } | ConvertTo-Json -Depth 1 -Compress
 '{"Name":"json","Value":7}' | ConvertFrom-Json | Select-Object -ExpandProperty Name
 'Name,Value
 csv,8' | ConvertFrom-Csv | Select-Object -ExpandProperty Name

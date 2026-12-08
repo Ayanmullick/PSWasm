@@ -43,7 +43,7 @@ internal sealed class PowerShellWasmVariableAnalysis
         foreach (var parameter in parameters ?? body.Parameters)
         {
             analysis.Write(parameter.Name, parameter.TypeName);
-            if (parameter.ValidateSet.Count > 0 || parameter.AdditionalTypeNames.Count > 0) analysis.MarkDynamic(parameter.Name);
+            if (parameter.ValidationRules.Count > 0 || parameter.AdditionalTypeNames.Count > 0) analysis.MarkDynamic(parameter.Name);
         }
         analysis.Script(body);
         return analysis.Finish();
@@ -126,11 +126,18 @@ internal sealed class PowerShellWasmVariableAnalysis
         if (target is ArrayExpressionAst array) { foreach (var item in array.Items) Target(item); return; }
         string? type = null;
         var count = 0;
-        while (target is CastExpressionAst cast) { type = cast.TypeName; count++; target = cast.Operand; }
+        var hasValidation = false;
+        while (target is CastExpressionAst cast)
+        {
+            hasValidation |= cast.Validation is not null;
+            if (cast.Validation is null) type = cast.TypeName;
+            count++;
+            target = cast.Operand;
+        }
         if (target is VariableExpressionAst variable && !variable.IsEnvironment)
         {
             Write(variable.Name, type);
-            if (count > 1) MarkDynamic(variable.Name);
+            if (hasValidation || count > 1) MarkDynamic(variable.Name);
         }
         else Expression(target);
     }

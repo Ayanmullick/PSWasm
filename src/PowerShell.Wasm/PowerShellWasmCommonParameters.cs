@@ -34,7 +34,46 @@ internal sealed class PowerShellWasmCommonParameters
     public IDisposable Apply(PowerShellWasmExecutionContext executionContext) =>
         executionContext.WithTemporaryVariables(_preferenceOverrides);
 
-    public Invocation CreateInvocation(PowerShellWasmExecutionContext context) => new(this, context);
+    public async ValueTask<Invocation> CreateInvocationAsync(PowerShellWasmExecutionContext context, CancellationToken token)
+    {
+        var caller = context.CaptureActivation();
+        var output = await CreateCaptureAsync("OutVariable", "ov");
+        var errors = await CreateCaptureAsync("ErrorVariable", "ev");
+        var information = await CreateCaptureAsync("InformationVariable", "iv");
+        var warnings = await CreateCaptureAsync("WarningVariable", "wv");
+        TryGetValue("PipelineVariable", "pv", out var target);
+        var pipelineVariable = Convert.ToString(target, CultureInfo.InvariantCulture)?.TrimStart('+');
+        return new Invocation(context, caller, output, errors, information, warnings, pipelineVariable);
+
+        async ValueTask<IList?> CreateCaptureAsync(string name, string alias)
+        {
+            if (!TryGetValue(name, alias, out var variable)) return null;
+            var variableName = Convert.ToString(variable, CultureInfo.InvariantCulture) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(variableName)) return null;
+            var append = variableName.StartsWith('+');
+            if (append) variableName = variableName[1..];
+            var existing = append ? context.GetRawVariable(variableName) : null;
+            // SetupVariable reuses an append target's mutable IList. Assigning the capture list invokes the
+            // variable's retained validators on its initial contents before individual records are appended.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L2551-L2604
+            IList values;
+            if (existing is IList list && !list.IsFixedSize)
+            {
+                values = list;
+            }
+            else
+            {
+                var collected = new ArrayList();
+                if (existing is IList fixedList)
+                    collected.AddRange(fixedList);
+                else if (existing is not null)
+                    foreach (var item in PowerShellWasmOutput.Enumerate(existing)) collected.Add(item);
+                values = collected;
+            }
+            await context.SetCaptureVariableAsync(caller, variableName, values, token);
+            return values;
+        }
+    }
 
     // LanguagePrimitives converts named/numeric enum arguments first, then tries an unambiguous name prefix.
     // The CommonParameters property setter independently rejects null and the reserved Suspend value.
@@ -78,83 +117,33 @@ internal sealed class PowerShellWasmCommonParameters
         }
     }
 
-    internal sealed class Invocation : IDisposable
+    internal sealed class Invocation(PowerShellWasmExecutionContext context, PowerShellWasmExecutionContext.Activation caller,
+        IList? output, IList? errors, IList? information, IList? warnings, string? pipelineVariable) : IAsyncDisposable
     {
-        private readonly PowerShellWasmExecutionContext _context;
-        private readonly PowerShellWasmExecutionContext.Activation _caller;
-        private readonly IList? _output, _errors, _information, _warnings;
-        private readonly string? _pipelineVariable;
-
-        internal Invocation(PowerShellWasmCommonParameters parameters, PowerShellWasmExecutionContext context)
-        {
-            _context = context;
-            _caller = context.CaptureActivation();
-            _output = CreateCapture(parameters, "OutVariable", "ov");
-            _errors = CreateCapture(parameters, "ErrorVariable", "ev");
-            _information = CreateCapture(parameters, "InformationVariable", "iv");
-            _warnings = CreateCapture(parameters, "WarningVariable", "wv");
-            if (parameters.TryGetValue("PipelineVariable", "pv", out var pipelineVariable))
-            {
-                _pipelineVariable = Convert.ToString(pipelineVariable, CultureInfo.InvariantCulture)?.TrimStart('+');
-                if (!string.IsNullOrWhiteSpace(_pipelineVariable)) context.SetVariable(_caller, _pipelineVariable, null);
-            }
-        }
-
-        private IList? CreateCapture(PowerShellWasmCommonParameters parameters, string name, string alias)
-        {
-            if (!parameters.TryGetValue(name, alias, out var variable)) return null;
-            var variableName = Convert.ToString(variable, CultureInfo.InvariantCulture) ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(variableName)) return null;
-            var append = variableName.StartsWith('+');
-            if (append) variableName = variableName[1..];
-            var existing = append ? _context.GetRawVariable(variableName) : null;
-            // SetupVariable reuses an append target's mutable IList so pipeline stages observe the same capture.
-            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L2551-L2604
-            IList values;
-            if (existing is IList list && !list.IsFixedSize)
-            {
-                values = list;
-            }
-            else
-            {
-                var collected = new List<object?>();
-                if (existing is IList fixedList)
-                    foreach (var item in fixedList) collected.Add(item);
-                else if (existing is not null) collected.AddRange(PowerShellWasmOutput.Enumerate(existing));
-                values = collected;
-            }
-            _context.SetVariable(_caller, variableName, values);
-            return values;
-        }
+        private readonly PowerShellWasmExecutionContext.PipelineVariable? _pipelineSlot = string.IsNullOrWhiteSpace(pipelineVariable)
+            ? null : context.OpenPipelineVariable(caller, pipelineVariable);
 
         // Common diagnostic variables observe nested writes even when the command redirects the record to $null.
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/MshCommandRuntime.cs#L716-L725
         internal void ObserveDiagnostic(string stream, object? value)
         {
-            if (stream.Equals("Error", StringComparison.OrdinalIgnoreCase)) _errors?.Add(value);
-            else if (stream.Equals("Warning", StringComparison.OrdinalIgnoreCase)) _warnings?.Add(value);
-            else if (stream.Equals("Information", StringComparison.OrdinalIgnoreCase)) _information?.Add(value);
+            if (stream.Equals("Error", StringComparison.OrdinalIgnoreCase)) errors?.Add(value);
+            else if (stream.Equals("Warning", StringComparison.OrdinalIgnoreCase)) warnings?.Add(value);
+            else if (stream.Equals("Information", StringComparison.OrdinalIgnoreCase)) information?.Add(value);
         }
 
-        internal object? ObserveOutput(object? record)
+        internal ValueTask ObserveOutputAsync(object? record, CancellationToken token)
         {
-            if (PowerShellWasmExecutionContext.IsStreamRecord(record)) return record;
+            if (PowerShellWasmExecutionContext.IsStreamRecord(record)) return ValueTask.CompletedTask;
 
             // Native Pipe.Add collects OutVariable and updates PipelineVariable before delivering the success record.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/Pipe.cs#L393-L425
             var value = PowerShellWasmPipelineValue.Unwrap(record);
-            _output?.Add(value);
-            if (!string.IsNullOrWhiteSpace(_pipelineVariable))
-            {
-                _context.SetVariable(_caller, _pipelineVariable, value);
-            }
-            return record;
+            output?.Add(value);
+            return _pipelineSlot?.WriteAsync(value, token) ?? ValueTask.CompletedTask;
         }
 
-        public void Dispose()
-        {
-            if (!string.IsNullOrWhiteSpace(_pipelineVariable)) _context.SetVariable(_caller, _pipelineVariable, null);
-        }
+        public ValueTask DisposeAsync() => _pipelineSlot?.DisposeAsync() ?? ValueTask.CompletedTask;
     }
 
     private void AddSwitchPreference(string name, string alias, string preferenceName)

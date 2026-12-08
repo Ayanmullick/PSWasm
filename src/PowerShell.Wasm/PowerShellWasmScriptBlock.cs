@@ -2,7 +2,7 @@ using PSWasm.Language;
 
 namespace PSWasm;
 
-internal enum PowerShellWasmScriptBlockInvocation { Host, Pipeline, PipelineBeginEnd, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate, ReplaceEvaluator }
+internal enum PowerShellWasmScriptBlockInvocation { Host, ForEachProcess, ForEachBeginEnd, WhereFilter, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate, ReplaceEvaluator, Validation }
 
 public sealed class PowerShellWasmScriptBlock
 {
@@ -40,7 +40,7 @@ public sealed class PowerShellWasmScriptBlock
 
     internal ValueTask InvokeOutputAsync(
         object? input, IReadOnlyDictionary<string, object?>? variables, CancellationToken cancellationToken,
-        PowerShellWasmScriptBlockInvocation invocation = PowerShellWasmScriptBlockInvocation.Pipeline) =>
+        PowerShellWasmScriptBlockInvocation invocation = PowerShellWasmScriptBlockInvocation.ForEachProcess) =>
         _invokeOutput(input, variables, invocation, cancellationToken);
 
     public ValueTask<IReadOnlyList<object?>> InvokeAsync(object? input = null, CancellationToken cancellationToken = default) =>

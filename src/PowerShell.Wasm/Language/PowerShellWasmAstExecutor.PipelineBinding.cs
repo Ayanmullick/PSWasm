@@ -31,7 +31,7 @@ internal sealed partial class PowerShellWasmAstExecutor
     private async ValueTask<bool> BindPipelineRecordAsync(PipelineParameterBinding binding, object? input, CancellationToken token)
     {
         foreach (var p in binding.BoundThisRecord)
-            executionContext.SetParameterVariable(p, binding.InitialValues.GetValueOrDefault(p.Name), retainConstraint: true);
+            executionContext.SetParameterVariable(p, binding.InitialValues.GetValueOrDefault(p.Name), retainConstraint: false);
         binding.BoundThisRecord.Clear();
         binding.ParameterSets?.StartRecord();
 
@@ -72,9 +72,9 @@ internal sealed partial class PowerShellWasmAstExecutor
                     }
 
                     if (binding.ParameterSets?.Narrow(p, AtPass) == false) return await AmbiguousAsync();
-                    if (ParameterValidationError(p, value) is { } message)
+                    if (await ParameterValidationErrorAsync(p, value, token) is { } validation)
                     {
-                        await WritePipelineBindingErrorAsync(binding, input, "ParameterArgumentValidationError", "ParameterBindingValidationException", message, token);
+                        await WritePipelineValidationErrorAsync(binding, p, input, validation.Message, token, validation.Cause);
                         return false;
                     }
                     if (MandatoryArgumentError(p, value) is { } mandatory)
@@ -83,7 +83,7 @@ internal sealed partial class PowerShellWasmAstExecutor
                         return false;
                     }
 
-                    executionContext.SetParameterVariable(p, value, retainConstraint: true);
+                    executionContext.SetParameterVariable(p, value, retainConstraint: false);
                     binding.BoundParameters[p.Name] = value;
                     binding.BoundThisRecord.Add(p);
                 }
@@ -121,6 +121,24 @@ internal sealed partial class PowerShellWasmAstExecutor
         string exceptionType, string message, CancellationToken token) =>
         executionContext.WritePipelineBindingErrorAsync(binding.CommandName == "&" ? id : id + "," + binding.CommandName,
             exceptionType, message, input, token, scriptParameter: true);
+
+    private InvalidOperationException ValidationBindingError(string? commandName, ParameterDeclarationAst parameter,
+        object? target, string message, Exception? cause = null)
+    {
+        var prefix = $"Cannot validate argument on parameter '{parameter.Name}'. ";
+        cause ??= PowerShellWasmExceptionTypes.Create("System.Management.Automation.ValidationMetadataException",
+            message.StartsWith(prefix, StringComparison.Ordinal) ? message[prefix.Length..] : message);
+        return executionContext.CreateValidationBindingError(commandName, message, cause, target);
+    }
+
+    private ValueTask WritePipelineValidationErrorAsync(PipelineParameterBinding binding, ParameterDeclarationAst parameter,
+        object? input, string message, CancellationToken token, Exception? cause = null)
+    {
+        var error = ValidationBindingError(binding.CommandName, parameter, input, message, cause);
+        return executionContext.WritePipelineBindingErrorAsync(binding.CommandName == "&" ? "ParameterArgumentValidationError" :
+            "ParameterArgumentValidationError," + binding.CommandName, "ParameterBindingValidationException", message, input,
+            token, scriptParameter: true, sourceError: error);
+    }
 
     private static bool TryGetPipelineProperty(object? input, ParameterDeclarationAst parameter, out object? value)
     {

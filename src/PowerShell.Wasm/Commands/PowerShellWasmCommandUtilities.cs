@@ -47,7 +47,7 @@ internal static class PowerShellWasmCommandUtilities
 
     public static bool ToBoolean(object? value)
     {
-        value = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(value));
+        value = Language.PowerShellWasmNoteProperties.Base(PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(value)));
         return value switch
         {
             null => false,
@@ -85,6 +85,13 @@ internal static class PowerShellWasmCommandUtilities
     {
         target = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(target));
         value = null;
+        if (target is Language.PowerShellWasmNoteProperties view)
+        {
+            if (view.Notes.TryGetValue(memberName, out value)) return true;
+            target = view.Value;
+            if ((target is not System.Collections.IDictionary map || !map.Contains(memberName)) &&
+                TryGetAdaptedProperty(target, memberName, out value)) return true;
+        }
         if (target is null)
         {
             return false;
@@ -131,6 +138,39 @@ internal static class PowerShellWasmCommandUtilities
         }
 
         return false;
+    }
+
+    internal static IEnumerable<string> GetAdaptedPropertyNames(object source) => source switch
+        {
+            string => ["Length"],
+            Dictionary<string, object?> => [],
+            System.Collections.IDictionary => ["Count", "Keys", "Values", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
+            System.Collections.DictionaryEntry => ["Name", "Key", "Value"],
+            Array => ["Count", "Length", "LongLength", "Rank", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
+            System.Collections.IList => ["Count", "Capacity", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
+            Language.PowerShellWasmSwitchParameter => ["IsPresent"],
+            Language.PowerShellWasmDotNetType => ["Name", "FullName"],
+            DateTime or DateTimeOffset => ["Date", "DateTime", "Day", "DayOfWeek", "DayOfYear", "Hour", "Kind", "LocalDateTime", "Millisecond",
+                "Minute", "Month", "Offset", "Second", "Ticks", "TimeOfDay", "UtcDateTime", "Year"],
+            TimeSpan => ["Days", "Hours", "Minutes", "Seconds", "Milliseconds", "Ticks", "TotalDays", "TotalHours", "TotalMinutes", "TotalSeconds", "TotalMilliseconds"],
+            TimeZoneInfo => ["Id", "DisplayName", "StandardName", "DaylightName", "BaseUtcOffset", "SupportsDaylightSavingTime"],
+            _ => []
+        };
+
+    internal static bool TryGetAdaptedProperty(object source, string name, out object? value)
+    {
+        if (Language.PowerShellWasmDotNetBridge.TryGetInstanceMember(source, name, out value) && value is not Language.PowerShellWasmDotNetMethod) return true;
+        if (source is System.Collections.ICollection collection)
+        {
+            if (name.Equals("SyncRoot", StringComparison.OrdinalIgnoreCase)) { value = collection.SyncRoot; return true; }
+            if (name.Equals("IsSynchronized", StringComparison.OrdinalIgnoreCase)) { value = collection.IsSynchronized; return true; }
+        }
+        if (source is System.Collections.IList list)
+        {
+            if (name.Equals("IsFixedSize", StringComparison.OrdinalIgnoreCase)) { value = list.IsFixedSize; return true; }
+            if (name.Equals("IsReadOnly", StringComparison.OrdinalIgnoreCase)) { value = list.IsReadOnly; return true; }
+        }
+        return Language.PowerShellWasmAstExecutor.TryGetCollectionProperty(source, name, out value);
     }
 
     public static int CompareValues(object? left, object? right)
@@ -229,6 +269,7 @@ internal static class PowerShellWasmCommandUtilities
 
     private static IEnumerable<object?> Enumerate(object? value)
     {
+        value = Language.PowerShellWasmNoteProperties.ForEnumeration(value);
         value = PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(value));
         if (value is null)
         {

@@ -7,7 +7,7 @@ namespace PSWasm.Language;
 // Null-conditional member reference: member-access parsing for the QuestionDot token.
 // Null coalescing assignment reference: compound assignment parsing for the QuestionQuestion token followed by Equals.
 // Browser note: this parser models a browser-safe PowerShell subset and produces the PSWasm AST profile.
-public sealed class PowerShellWasmParser
+public sealed partial class PowerShellWasmParser
 {
     public ScriptAst Parse(string script) => Parse(script, insideCatch: false, allowNamedBlocks: true);
 
@@ -713,6 +713,7 @@ public sealed class PowerShellWasmParser
             string? defaultSet = null;
             foreach (var parts in ReadAttributeArguments(tokens, 1, afterPosition - 1))
             {
+                if (parts[0].Kind != PowerShellWasmTokenKind.Identifier) continue;
                 if (parts[0].Text.Equals("DefaultParameterSetName", StringComparison.OrdinalIgnoreCase))
                 {
                     if (defaultSet is not null) throw new InvalidOperationException("Duplicate CmdletBinding argument 'DefaultParameterSetName'.");
@@ -781,6 +782,7 @@ public sealed class PowerShellWasmParser
     private static ParameterDeclarationAst ReadParameterDeclaration(IReadOnlyList<PowerShellWasmToken> tokens, ref int position)
     {
         var annotations = new List<string>();
+        var validators = new List<ParameterValidationRule>();
         var options = new ParameterOptions();
         bool hasParameterAttribute = false;
         while (CurrentKind(tokens, position) == PowerShellWasmTokenKind.LBracket)
@@ -788,11 +790,14 @@ public sealed class PowerShellWasmParser
             var start = position + 1;
             var annotation = ReadParameterTypeName(tokens, ref position);
             annotations.Add(annotation);
-            if (GetAttributeAnnotationName(annotation).Equals("Parameter", StringComparison.OrdinalIgnoreCase))
+            var attributeName = GetAttributeAnnotationName(annotation);
+            if (attributeName.Equals("Parameter", StringComparison.OrdinalIgnoreCase))
             {
                 hasParameterAttribute = true;
                 ReadParameterOptions(tokens, start, position - 1, options);
             }
+            else if (ReadValidationRule(annotation, attributeName, tokens, start, position - 1) is { } validator)
+                validators.Add(validator);
             SkipParameterNewLines(tokens, ref position);
         }
 
@@ -822,8 +827,11 @@ public sealed class PowerShellWasmParser
             defaultValue = ParseExpression(defaultTokens);
         }
 
-        return new ParameterDeclarationAst(name, typeName, defaultValue, ExtractParameterAliases(annotations), ExtractValidateSetValues(annotations))
+        var validateSet = validators.OfType<ParameterSetValidation>().SelectMany(rule => rule.Values).ToArray();
+        validators.Reverse(); // Compiled parameter metadata visits attributes from the variable outward.
+        return new ParameterDeclarationAst(name, typeName, defaultValue, ExtractParameterAliases(annotations), validateSet)
         {
+            ValidationRules = validators,
             AdditionalTypeNames = typeConstraints.Skip(1).ToArray(), HasParameterAttribute = hasParameterAttribute,
             ValueFromPipeline = options.ByValue, ValueFromPipelineByPropertyName = options.ByProperty,
             RemainingArgumentsOption = options.RemainingArguments, Position = options.Position, NamedParameterSets = options.NamedSets,
@@ -859,7 +867,10 @@ public sealed class PowerShellWasmParser
         foreach (var arg in SplitTopLevel(args, PowerShellWasmTokenKind.Comma))
         {
             var parts = arg.Where(static token => token.Kind != PowerShellWasmTokenKind.NewLine).ToArray();
-            if (parts.Length > 0 && parts[0].Kind == PowerShellWasmTokenKind.Identifier) yield return parts;
+            if (parts.Length == 0) continue;
+            // Newlines inside a script-valued attribute argument separate statements in the predicate.
+            yield return parts[0].Kind == PowerShellWasmTokenKind.LBrace
+                ? arg.Where(token => token.Offset >= parts[0].Offset && token.Offset <= parts[^1].Offset).ToArray() : parts;
         }
     }
 
@@ -880,6 +891,7 @@ public sealed class PowerShellWasmParser
         bool byValue = false, byProperty = false, remaining = false;
         foreach (var parts in ReadAttributeArguments(tokens, start, end))
         {
+            if (parts[0].Kind != PowerShellWasmTokenKind.Identifier) continue;
             var option = parts[0].Text.ToLowerInvariant();
             if (option is not ("mandatory" or "valuefrompipeline" or "valuefrompipelinebypropertyname" or "valuefromremainingarguments" or "parametersetname" or "position")) continue;
             if (!seen.Add(option)) throw new InvalidOperationException($"Duplicate Parameter attribute argument '{parts[0].Text}'.");
@@ -955,21 +967,82 @@ public sealed class PowerShellWasmParser
         return aliases;
     }
 
-    private static IReadOnlyList<string> ExtractValidateSetValues(IEnumerable<string> annotations)
+    private static ParameterValidationRule? ReadValidationRule(string annotation, string name, IReadOnlyList<PowerShellWasmToken> tokens, int start, int end)
+    {
+        if (name.Equals("ValidateRange", StringComparison.OrdinalIgnoreCase)) return ReadRangeValidation(annotation, tokens, start, end);
+        if (name.Equals("ValidateSet", StringComparison.OrdinalIgnoreCase)) return ReadSetValidation(tokens, start, end);
+        return ReadAdditionalValidationRule(name, tokens, start, end);
+    }
+
+    private static ParameterValidationRule ReadSetValidation(IReadOnlyList<PowerShellWasmToken> tokens, int start, int end)
     {
         var values = new List<string>();
-        foreach (var annotation in annotations)
+        var named = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool ignoreCase = true;
+        string? errorMessage = null;
+        foreach (var parts in ReadAttributeArguments(tokens, start, end))
         {
-            if (!GetAttributeAnnotationName(annotation).Equals("ValidateSet", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            values.AddRange(ExtractAttributeStringArguments(annotation));
+            if (parts[0].Kind != PowerShellWasmTokenKind.Identifier)
+                values.Add(PowerShellWasmAstExecutor.ToInvariantString(ReadValidationConstant(parts)));
+            else if (!named.Add(parts[0].Text))
+                throw new InvalidOperationException($"Duplicate named arguments '{parts[0].Text}' are not allowed.");
+            else if (parts[0].Text.Equals("IgnoreCase", StringComparison.OrdinalIgnoreCase))
+                ignoreCase = ReadAttributeBooleanArgument(parts);
+            else if (parts[0].Text.Equals("ErrorMessage", StringComparison.OrdinalIgnoreCase) && parts.Length >= 3)
+                errorMessage = PowerShellWasmAstExecutor.ToInvariantString(ReadValidationConstant(parts[2..]));
+            else
+                return new InvalidParameterValidation(new("PropertyNotFoundForType", "RuntimeException",
+                    $"Property '{parts[0].Text}' cannot be found for type 'System.Management.Automation.CmdletBindingAttribute'."));
         }
-
-        return values;
+        if (values.Count == 0)
+            return new InvalidParameterValidation(new("ArgumentOutOfRange", "PSArgumentOutOfRangeException",
+                "Cannot process argument because the value of argument \"validValues\" is out of range. Change argument \"validValues\" " +
+                "to a value that is within range. (Parameter 'validValues')\nActual value was System.String[]."));
+        return new ParameterSetValidation(values, ignoreCase, errorMessage);
     }
+
+    private static ParameterValidationRule ReadRangeValidation(string annotation, IReadOnlyList<PowerShellWasmToken> tokens, int start, int end)
+    {
+        // Bare names in an attribute are named properties; only positional constants select its constructor.
+        var arguments = new List<object?>();
+        var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parts in ReadAttributeArguments(tokens, start, end))
+        {
+            if (parts[0].Kind != PowerShellWasmTokenKind.Identifier)
+                arguments.Add(ReadValidationConstant(parts));
+            else if (!properties.Add(parts[0].Text))
+                throw new InvalidOperationException($"Duplicate named arguments '{parts[0].Text}' are not allowed.");
+        }
+        var rule = ParameterRangeValidation.Create(arguments.ToArray(), annotation.Split('(', 2)[0]);
+        if (rule is not InvalidParameterValidation && properties.FirstOrDefault() is { } unknown)
+            return new InvalidParameterValidation(new("PropertyNotFoundForType", "RuntimeException",
+                $"Property '{unknown}' cannot be found for type 'System.Management.Automation.ValidateRangeAttribute'."));
+        return rule;
+    }
+
+    private static object? ReadValidationConstant(PowerShellWasmToken[] parts) => Constant(ParseExpression(parts));
+
+    // Read only constant expressions and allowlisted static members; validation metadata cannot execute user commands.
+    private static object? Constant(ExpressionAst expression) => expression switch
+    {
+        NumberExpressionAst number => number.Value,
+        StringExpressionAst text when text.IsConstant => text.Value,
+        VariableExpressionAst { IsEnvironment: false } v when v.Name.Equals("null", StringComparison.OrdinalIgnoreCase) => null,
+        VariableExpressionAst { IsEnvironment: false } v when v.Name.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+        VariableExpressionAst { IsEnvironment: false } v when v.Name.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+        ParenthesizedExpressionAst paren => Constant(paren.Expression),
+        UnaryExpressionAst { Operator: PowerShellWasmUnaryOperator.Minus or PowerShellWasmUnaryOperator.Plus } unary =>
+            PowerShellWasmAstExecutor.NumericConstant(0, Constant(unary.Operand), unary.Operator == PowerShellWasmUnaryOperator.Minus
+                ? PowerShellWasmBinaryOperator.Subtract : PowerShellWasmBinaryOperator.Add),
+        BinaryExpressionAst binary => PowerShellWasmAstExecutor.NumericConstant(Constant(binary.Left), Constant(binary.Right), binary.Operator),
+        CastExpressionAst cast => PowerShellWasmAstExecutor.CastValue(cast.TypeName, Constant(cast.Operand)),
+        StaticMemberAccessExpressionAst { Target: TypeLiteralExpressionAst type } member
+            when type.TypeName.Equals("System.Management.Automation.ValidateRangeKind", StringComparison.OrdinalIgnoreCase) &&
+                ParameterRangeKindValidation.TryGetKind(member.MemberName, out var kind) => kind,
+        StaticMemberAccessExpressionAst { Target: TypeLiteralExpressionAst type } member
+            when PowerShellWasmDotNetBridge.TryGetStaticMember(PowerShellWasmDotNetBridge.ResolveType(type.TypeName), member.MemberName, out var value) => value,
+        _ => throw new InvalidOperationException("A parameter validation attribute requires a constant argument.")
+    };
 
     private static IReadOnlyList<string> ExtractAttributeStringArguments(string annotation)
     {
@@ -3036,6 +3109,7 @@ public sealed class PowerShellWasmParser
                 return false;
             }
 
+            var start = _position + 1;
             _position = afterTypePosition;
             if (typeName.Equals("ordered", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("The ordered attribute is valid only on a hashtable literal.");
@@ -3045,7 +3119,11 @@ public sealed class PowerShellWasmParser
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs
             if (typeName.Contains('(') && !IsAttributedVariable(operand))
                 throw new InvalidOperationException("An attribute expression must precede a variable.");
-            cast = new CastExpressionAst(typeName, operand);
+            cast = new CastExpressionAst(typeName, operand)
+            {
+                Validation = typeName.Contains('(')
+                    ? ReadValidationRule(typeName, GetAttributeAnnotationName(typeName), tokens, start, afterTypePosition - 1) : null
+            };
             return true;
         }
 

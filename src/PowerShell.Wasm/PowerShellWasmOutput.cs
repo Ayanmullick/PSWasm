@@ -27,6 +27,7 @@ internal static class PowerShellWasmOutput
 
     internal static IEnumerable<object?> Enumerate(object? value)
     {
+        value = Language.PowerShellWasmNoteProperties.ForEnumeration(value);
         if (IsNoOutput(value)) yield break;
         if (value is IEnumerable values and not string and not IDictionary and not IReadOnlyDictionary<string, object?>)
         {

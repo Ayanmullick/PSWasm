@@ -133,6 +133,7 @@ internal static class PowerShellWasmDotNetBridge
             aliases[qualified] = aliases["System." + qualified] = "System." + qualified;
         }
         aliases["ArrayList"] = ArrayListType;
+        aliases["Collections.ArrayList"] = ArrayListType;
         aliases["System.Collections.ArrayList"] = ArrayListType;
 #if PSWASM_CRYPTO
         aliases["Convert"] = ConvertType;
@@ -433,7 +434,7 @@ internal static class PowerShellWasmDotNetBridge
             value = new PowerShellWasmSwitchParameter(true);
             return true;
         }
-        if ((type.FullName is HashtableType or OrderedDictionaryType or SwitchParameterType) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
+        if ((type.FullName is HashtableType or OrderedDictionaryType or SwitchParameterType or ArrayListType) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
         {
             value = new PowerShellWasmDotNetMethod(type.FullName, memberName, null, IsStatic: true);
             return true;
@@ -805,6 +806,7 @@ internal static class PowerShellWasmDotNetBridge
             };
         }
         if (method.DeclaringType == RegexType && method.IsStatic) return ConstructRegex(arguments);
+        if (method.DeclaringType == ArrayListType && method.IsStatic) return InvokeArrayListConstructor(arguments, scriptContext);
         if (method.DeclaringType == MatchType && method.Target is Match match)
         {
             RequireArgumentCount(method, arguments, 1);
@@ -980,6 +982,7 @@ internal static class PowerShellWasmDotNetBridge
     internal static string? GetKnownRuntimeTypeName(object value) =>
         PowerShellWasmExceptionTypes.TryGetDescriptorType(value, out var exceptionType) ? exceptionType : value switch
     {
+        PowerShellWasmNoteProperties view => GetKnownRuntimeTypeName(view.Value),
         string[] => "System.String[]",
         Regex => RegexType,
         RegexOptions => RegexOptionsType,
@@ -1040,7 +1043,7 @@ internal static class PowerShellWasmDotNetBridge
         _ => null
     };
 
-    private static string GetSimpleTypeName(string fullName)
+    internal static string GetSimpleTypeName(string fullName)
     {
         // CLR nested collection types use '+'; generic argument namespaces do not belong to the simple type name.
         var name = fullName.Contains('`') && fullName.IndexOf('[') is var arguments && arguments >= 0
@@ -1297,6 +1300,29 @@ internal static class PowerShellWasmDotNetBridge
             "datetime" => input is List<DateTime>,
             _ => false
         };
+
+    // ArrayList has precisely three CLR constructors: empty, capacity, and ICollection. No type discovery is needed.
+    // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/Collections/ArrayList.cs
+    private static ArrayList InvokeArrayListConstructor(IReadOnlyList<object?> arguments, PowerShellWasmExecutionContext? context)
+    {
+        if (arguments.Count == 0) return [];
+        if (arguments.Count != 1)
+        {
+            var message = $"Cannot find an overload for \"new\" and the argument count: \"{arguments.Count}\".";
+            throw context?.CreateStatementError("System.Management.Automation.MethodException", message, "MethodCountCouldNotFindBest")
+                ?? new InvalidOperationException(message);
+        }
+        var value = arguments[0];
+        if (value is ICollection collection) return new ArrayList(collection);
+        if (value is null)
+            throw InstanceMethodErrorOrInner(new ArgumentNullException(null, "Value cannot be null. (Parameter 'c')"));
+        var capacity = ReadInt32Argument(value, "capacity", ".ctor", context);
+        if (capacity < 0)
+            throw InstanceMethodErrorOrInner(new ArgumentOutOfRangeException(null, "'capacity' must be non-negative. (Parameter 'capacity')"));
+        return new ArrayList(capacity);
+
+        Exception InstanceMethodErrorOrInner(Exception error) => context is null ? error : InstanceMethodError(context, ".ctor", 1, error);
+    }
 
     private static ArrayList ConstructArrayList(IReadOnlyList<object?> arguments)
     {
@@ -1585,6 +1611,7 @@ internal static class PowerShellWasmDotNetBridge
     {
         member = memberName.ToLowerInvariant() switch
         {
+            "capacity" when list is ArrayList arrayList => arrayList.Capacity,
             "isfixedsize" => list.IsFixedSize,
             "isreadonly" => list.IsReadOnly,
             _ => null
@@ -2048,8 +2075,8 @@ internal static class PowerShellWasmDotNetBridge
             throw context.CreateStatementError("System.Management.Automation.MethodException",
                 $"Cannot find an overload for \"Substring\" and the argument count: \"{arguments.Count}\".", "MethodCountCouldNotFindBest");
         }
-        var start = ReadIndex(0, "startIndex");
-        var length = arguments.Count == 2 ? ReadIndex(1, "length") : 0;
+        var start = ReadInt32Argument(arguments[0], "startIndex", "Substring", context);
+        var length = arguments.Count == 2 ? ReadInt32Argument(arguments[1], "length", "Substring", context) : 0;
         try { return arguments.Count == 1 ? text.Substring(start) : text.Substring(start, length); }
         catch (ArgumentOutOfRangeException range) when (context is not null)
         {
@@ -2061,25 +2088,24 @@ internal static class PowerShellWasmDotNetBridge
                 : "Index and length must refer to a location within the string. (Parameter 'length')";
             throw InstanceMethodError(context, "Substring", arguments.Count, new ArgumentOutOfRangeException(null, reason));
         }
+    }
 
-        int ReadIndex(int index, string parameter)
+    private static int ReadInt32Argument(object? argument, string parameter, string method, PowerShellWasmExecutionContext? context)
+    {
+        try { return (int)PowerShellWasmAstExecutor.ConvertConstrainedValue("int", argument, " ")!; }
+        catch (Exception error) when (context is not null && error is InvalidOperationException or ArgumentException or FormatException or OverflowException or InvalidCastException)
         {
-            var argument = arguments[index];
-            try { return (int)PowerShellWasmAstExecutor.ConvertConstrainedValue("int", argument, " ")!; }
-            catch (Exception error) when (context is not null && error is InvalidOperationException or ArgumentException or FormatException or OverflowException or InvalidCastException)
+            var input = ToInvariantString(argument);
+            var reason = error.GetBaseException() switch
             {
-                var input = ToInvariantString(argument);
-                var reason = error.GetBaseException() switch
-                {
-                    FormatException => $"The input string '{input}' was not in a correct format.",
-                    OverflowException => "Value was either too large or too small for an Int32.",
-                    var cause => cause.Message
-                };
-                var conversion = $"Cannot convert value \"{input}\" to type \"System.Int32\". Error: \"{reason}\"";
-                throw context.CreateStatementError("System.Management.Automation.MethodException",
-                    $"Cannot convert argument \"{parameter}\", with value: \"{input}\", for \"Substring\" to type \"System.Int32\": \"{conversion}\"",
-                    "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(conversion), PowerShellWasmExceptionTypes.InvalidCast);
-            }
+                FormatException => $"The input string '{input}' was not in a correct format.",
+                OverflowException => "Value was either too large or too small for an Int32.",
+                var cause => cause.Message
+            };
+            var conversion = $"Cannot convert value \"{input}\" to type \"System.Int32\". Error: \"{reason}\"";
+            throw context.CreateStatementError("System.Management.Automation.MethodException",
+                $"Cannot convert argument \"{parameter}\", with value: \"{input}\", for \"{method}\" to type \"System.Int32\": \"{conversion}\"",
+                "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(conversion), PowerShellWasmExceptionTypes.InvalidCast);
         }
     }
 

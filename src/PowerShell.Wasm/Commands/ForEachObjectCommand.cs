@@ -38,7 +38,7 @@ internal sealed class ForEachObjectCommand : IPowerShellWasmPipelineCommand
         public async ValueTask BeginAsync(CancellationToken cancellationToken)
         {
             if (_begin is not null) await _begin.InvokeOutputAsync(PowerShellWasmOutput.NoOutput, NoPipelineVariables,
-                cancellationToken, PowerShellWasmScriptBlockInvocation.PipelineBeginEnd);
+                cancellationToken, PowerShellWasmScriptBlockInvocation.ForEachBeginEnd);
         }
 
         public async ValueTask ProcessAsync(object? record, CancellationToken cancellationToken)
@@ -62,7 +62,7 @@ internal sealed class ForEachObjectCommand : IPowerShellWasmPipelineCommand
         {
             if (!_hasPipelineInput) await ProcessAsync(PowerShellWasmOutput.NoOutput, cancellationToken);
             if (_end is not null) await _end.InvokeOutputAsync(PowerShellWasmOutput.NoOutput, NoPipelineVariables,
-                cancellationToken, PowerShellWasmScriptBlockInvocation.PipelineBeginEnd);
+                cancellationToken, PowerShellWasmScriptBlockInvocation.ForEachBeginEnd);
         }
     }
 
