@@ -9,7 +9,11 @@ internal sealed class PowerShellWasmDiagnosticRecord(string typeName, string mes
     : Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
 {
     internal string TypeName => "System.Management.Automation." + typeName;
-    public override string ToString() => message;
+    // A command's specific explanation takes precedence over the underlying exception message.
+    // https://github.com/PowerShell/PowerShell/blob/v7.6.11/src/System.Management.Automation/engine/ErrorPackage.cs#L1683-L1695
+    public override string ToString() => typeName == "ErrorRecord" && TryGetValue("ErrorDetails", out var details)
+        && details is PowerShellWasmDiagnosticRecord { TypeName: "System.Management.Automation.ErrorDetails" } explanation
+        ? explanation.ToString() : message;
 
     internal static PowerShellWasmDiagnosticRecord MessageRecord(string stream, string message) =>
         new(stream + "Record", message) { ["Message"] = message };

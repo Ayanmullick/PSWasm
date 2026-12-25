@@ -82,6 +82,21 @@ internal sealed class FormatTableCommand : IPowerShellWasmPipelineCommand
 
 internal static class FormatCommandUtilities
 {
+    // Both formatters bind one positional Property array. Reject an extra argument before
+    // consuming pipeline input, including when the pipeline will produce no rows.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/CmdletParameterBinderController.cs#L925-L938
+    internal static void ValidateProperties(PowerShellWasmCommandContext context, bool table)
+    {
+        int count = context.Parameters.ContainsKey("Property") ? 0 : 1;
+        if (context.Arguments.Count <= count) return;
+        var extra = PowerShellWasmOutput.AsNull(context.Arguments[count]);
+        var text = extra is null ? "$null" : PowerShellWasmCommandUtilities.ToInvariantString(extra);
+        throw context.ExecutionContext.CreateCmdletException(table ? "Format-Table" : "Format-List",
+            table ? "Microsoft.PowerShell.Commands.FormatTableCommand" : "Microsoft.PowerShell.Commands.FormatListCommand",
+            "ParameterBindingException", "PositionalParameterNotFound", "InvalidArgument",
+            $"A positional parameter cannot be found that accepts argument '{text}'.");
+    }
+
     public static IEnumerable<object?> GetInput(PowerShellWasmCommandContext context)
     {
         if (context.Parameters.TryGetValue("InputObject", out var inputObject))

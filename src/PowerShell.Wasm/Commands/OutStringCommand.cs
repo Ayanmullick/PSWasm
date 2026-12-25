@@ -33,6 +33,7 @@ internal sealed class OutStringCommand : IPowerShellWasmPipelineCommand
 
     private static IEnumerable<object?> GetInput(PowerShellWasmCommandContext context)
     {
+        if (context.Parameters.TryGetValue("InputObject", out var value)) return PowerShellWasmOutput.Enumerate(value);
         if (context.PipelineInput.Count > 0)
         {
             return PowerShellWasmCommandUtilities.EnumeratePipelineValues(context.PipelineInput);

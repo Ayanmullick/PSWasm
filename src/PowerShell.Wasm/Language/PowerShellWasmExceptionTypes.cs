@@ -15,7 +15,8 @@ internal static class PowerShellWasmExceptionTypes
     internal const string SessionStateUnauthorized = "System.Management.Automation.SessionStateUnauthorizedAccessException";
     internal const string WriteError = "Microsoft.PowerShell.Commands.WriteErrorException";
 
-    private sealed record Classification(string Wrapper, string? Inner, bool InnerAfterWrapper = false, bool ExposeInner = false);
+    private sealed record Classification(string Wrapper, string? Inner, bool InnerAfterWrapper = false, bool ExposeInner = false,
+        string? MethodWrapper = null);
     private sealed record DescriptorType(string FullName);
     private static readonly ConditionalWeakTable<Exception, Classification> Classifications = new();
     private static readonly ConditionalWeakTable<object, DescriptorType> DescriptorTypes = new();
@@ -145,8 +146,13 @@ internal static class PowerShellWasmExceptionTypes
     internal static void ClassifyPreferenceStop(Exception error, Exception? original = null)
     {
         Classifications.Remove(error);
-        Classifications.Add(error, new(PreferenceStop, original is null ? null : Describe(original).Inner ?? Describe(original).Wrapper,
-            InnerAfterWrapper: true));
+        var cause = original is null ? null : Describe(original);
+        // A stopped member invocation can match the preference exception, the underlying
+        // argument/CLR exception, or the MethodException that wrapped it, in that order.
+        var method = cause is { Inner: not null, Wrapper: MethodInvocation or "System.Management.Automation.MethodException" }
+            ? cause.Wrapper : null;
+        Classifications.Add(error, new(PreferenceStop, cause?.Inner ?? cause?.Wrapper,
+            InnerAfterWrapper: true, MethodWrapper: method));
     }
 
     internal static void CopyClassification(Exception source, Exception target) => Classifications.Add(target, Describe(source));
@@ -158,6 +164,13 @@ internal static class PowerShellWasmExceptionTypes
     {
         var info = Describe(error);
         return info.ExposeInner ? info.Inner! : info.Wrapper;
+    }
+
+    // The callback wraps raw CLR failures and retains an existing RuntimeException's cause.
+    internal static string? CallbackCauseType(Exception error)
+    {
+        var info = Describe(error);
+        return info.Wrapper == Runtime ? info.Inner : info.Wrapper;
     }
 
     // A validator can throw either a language error or an actual allowlisted CLR exception.
@@ -212,6 +225,7 @@ internal static class PowerShellWasmExceptionTypes
         var info = Describe(error);
         var candidates = info.Inner is null ? new[] { info.Wrapper }
             : info.InnerAfterWrapper ? new[] { info.Wrapper, info.Inner } : new[] { info.Inner, info.Wrapper };
+        if (info.MethodWrapper is { } method) candidates = [.. candidates, method];
         foreach (var candidate in candidates)
         {
             var match = filters.FindIndex(filter => filter.Type == candidate);

@@ -1,21 +1,63 @@
-using System.Text.RegularExpressions;
 using PSWasm.Language;
+using Op = PSWasm.Language.PowerShellWasmBinaryOperator;
 
 namespace PSWasm.Commands;
 
 internal sealed class WhereObjectCommand : IPowerShellWasmPipelineCommand
 {
-    private const string CommandType = "Microsoft.PowerShell.Commands.WhereObjectCommand";
+    internal const string CommandType = "Microsoft.PowerShell.Commands.WhereObjectCommand";
 
-    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput) =>
-        new PowerShellWasmPerRecordProcessor(this, context, hasPipelineInput);
+    public IReadOnlyCollection<string> SwitchParameters => ["Not"];
+
+    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput)
+    {
+        var comparisons = ComparisonNames.Count(context.Parameters.ContainsKey);
+        if (comparisons > 1 || comparisons > 0 && context.Parameters.ContainsKey("FilterScript"))
+            throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "ParameterBindingException",
+                "AmbiguousParameterSet", "InvalidArgument", PowerShellWasmAstExecutor.AmbiguousSetMessage);
+        if (context.Parameters.ContainsKey("Not"))
+        {
+            PowerShellWasmCommandUtilities.BindSwitch(context, "Not", "Where-Object", CommandType);
+            if (context.Parameters.ContainsKey("Value") || context.Parameters.ContainsKey("FilterScript") || GetComparison(context) is not null)
+                throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "ParameterBindingException",
+                    "AmbiguousParameterSet", "InvalidArgument", PowerShellWasmAstExecutor.AmbiguousSetMessage);
+            var positional = context.Parameters.ContainsKey("Property") ? 0 : 1;
+            if (context.Arguments.Count > positional)
+            {
+                var extra = PowerShellWasmOutput.AsNull(context.Arguments[positional]) ?? "$null";
+                throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "ParameterBindingException",
+                    "PositionalParameterNotFound", "InvalidArgument", $"A positional parameter cannot be found that accepts argument '{extra}'.");
+            }
+            if (string.IsNullOrEmpty(GetPropertyName(context)))
+                throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "ParameterBindingValidationException",
+                    "ParameterArgumentValidationError", "InvalidData", "Cannot validate argument on parameter 'Property'. " +
+                    "The argument is null or empty. Provide an argument that is not null or empty, and then try the command again.");
+        }
+        return new PowerShellWasmPerRecordProcessor(this, context, hasPipelineInput);
+    }
 
     public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
-        var scriptBlock = PowerShellWasmCommandUtilities.GetScriptBlock(context, "FilterScript", "Process");
+        // Binding Not selects the unary property test even for -Not:$false. A positional block is then a property name.
+        // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/InternalCommands.cs#L1955-L1969
+        var input = context.PipelineInput;
+        if (context.Parameters.TryGetValue("InputObject", out var explicitInput))
+        {
+            if (input.Count > 0)
+            {
+                foreach (var item in PowerShellWasmCommandUtilities.EnumeratePipelineInput(input))
+                    await context.ExecutionContext.WritePipelineBindingErrorAsync("InputObjectNotBound," + CommandType,
+                        "ParameterBindingException", "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
+                        "or the input and its properties do not match any of the parameters that take pipeline input.", item.Value, cancellationToken);
+                return;
+            }
+            input = [explicitInput];
+        }
+        var negate = context.Parameters.ContainsKey("Not");
+        var scriptBlock = negate ? null : PowerShellWasmCommandUtilities.GetScriptBlock(context, "FilterScript", "Process");
         if (scriptBlock is not null)
         {
-            foreach (var item in PowerShellWasmCommandUtilities.EnumeratePipelineInput(context.PipelineInput))
+            foreach (var item in PowerShellWasmCommandUtilities.EnumeratePipelineInput(input))
             {
                 var filterOutput = await scriptBlock.InvokeCallbackAsync(item.Value, null, item.Variables,
                     PowerShellWasmScriptBlockInvocation.WhereFilter, cancellationToken);
@@ -37,39 +79,49 @@ internal sealed class WhereObjectCommand : IPowerShellWasmPipelineCommand
         }
 
         var propertyName = GetPropertyName(context);
-        if (string.IsNullOrWhiteSpace(propertyName))
+        if (string.IsNullOrEmpty(propertyName))
         {
             return;
         }
 
         var comparison = GetComparison(context);
-        var input = context.PipelineInput;
-        if (context.Parameters.TryGetValue("InputObject", out var explicitInput))
+        if (input.Count != 0 && !negate)
         {
-            if (input.Count > 0)
-            {
-                foreach (var item in PowerShellWasmCommandUtilities.EnumeratePipelineInput(input))
-                    await context.ExecutionContext.WritePipelineBindingErrorAsync("InputObjectNotBound," + CommandType,
-                        "ParameterBindingException", "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
-                        "or the input and its properties do not match any of the parameters that take pipeline input.", item.Value, cancellationToken);
-                return;
-            }
-            input = [explicitInput];
+            var hasValue = context.Parameters.ContainsKey("Value") || context.Arguments.Count > (context.Parameters.ContainsKey("Property") ? 0 : 1);
+            if (comparison is not null && !hasValue)
+                throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "PSArgumentException",
+                    "ValueNotSpecifiedForWhereObject", "InvalidArgument", "The specified operator requires both the -Property and -Value parameters. " +
+                    "Provide values for both parameters, and then try the command again.");
+            if (comparison is null && hasValue)
+                throw context.ExecutionContext.CreateCmdletException("Where-Object", CommandType, "PSArgumentException",
+                    "OperatorNotSpecified", "InvalidArgument", "An operator is required to compare the two specified values. " +
+                    "Include a valid operator in the command, and then try the command again. For example, Get-Process | Where-Object -Property Name -eq Idle");
         }
         foreach (var item in PowerShellWasmCommandUtilities.EnumeratePipelineInput(input))
         {
             var (resolved, propertyValue) = await ResolvePropertyAsync(context.ExecutionContext, item.Value, propertyName, cancellationToken);
             if (!resolved) continue;
-            bool matches;
-            try { matches = Matches(propertyValue, comparison, context.ExecutionContext.OutputFieldSeparator); }
-            catch (PowerShellWasmWildcardPattern.InvalidPatternException error)
+            // Like WhereObjectCommand.ProcessRecord, test the operator's entire result for truth.
+            // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/InternalCommands.cs#L2282-L2318
+            var result = propertyValue;
+            if (comparison is { } filter)
             {
-                var op = (comparison.CaseSensitive ? "C" : "I") + comparison.OperatorName.ToLowerInvariant();
-                await context.ExecutionContext.WriteCommandErrorAsync("OperatorFailed," + CommandType, "PSInvalidOperationException",
-                    $"The '{op}' operator failed: {error.Message}.", "InvalidOperation", "Where-Object", item.Value, cancellationToken);
-                continue;
+                try { result = context.ExecutionContext.Executor.EvaluateOperator(propertyValue, filter.Operator, filter.Expected); }
+                catch (InvalidOperationException error)
+                {
+                    var name = filter.Name.ToLowerInvariant();
+                    var op = name[0] == 'c' ? "C" + name[1..] : "I" + name.TrimStart('i');
+                    var badArgument = error.InnerException is ArgumentException;
+                    var id = badArgument ? "BadOperatorArgument," : "OperatorFailed,";
+                    var message = badArgument ? $"The argument to operator '{op}' is not valid: {error.Message}."
+                        : $"The '{op}' operator failed: {error.InnerException?.Message ?? error.Message}.";
+                    await context.ExecutionContext.WriteCommandErrorAsync(id + CommandType,
+                        badArgument ? "PSArgumentException" : "PSInvalidOperationException", message,
+                        badArgument ? "InvalidArgument" : "InvalidOperation", "Where-Object", item.Value, cancellationToken);
+                    continue;
+                }
             }
-            if (matches)
+            if (PowerShellWasmCommandUtilities.ToBoolean(result) != negate)
             {
                 await context.ExecutionContext.WriteOutputAsync(PowerShellWasmPipelineValue.Wrap(item.Value, item.Variables), cancellationToken);
             }
@@ -117,162 +169,57 @@ internal sealed class WhereObjectCommand : IPowerShellWasmPipelineCommand
         return (true, PowerShellWasmCommandUtilities.TryGetAdaptedProperty(source, matches[0], out value) ? value : null);
     }
 
-    private static string? GetPropertyName(PowerShellWasmCommandContext context)
-    {
-        if (context.Parameters.TryGetValue("Property", out var property))
-        {
-            return PowerShellWasmCommandUtilities.ToInvariantString(property);
-        }
+    private static string GetPropertyName(PowerShellWasmCommandContext context) =>
+        PowerShellWasmCommandUtilities.ToInvariantString(
+            context.Parameters.GetValueOrDefault("Property", context.Arguments.FirstOrDefault()));
 
-        return context.Arguments
-            .Where(static argument => argument is not PowerShellWasmScriptBlock)
-            .Select(PowerShellWasmCommandUtilities.ToInvariantString)
-            .FirstOrDefault(static argument => !string.IsNullOrWhiteSpace(argument));
-    }
-
-    private static WhereObjectComparison GetComparison(PowerShellWasmCommandContext context)
+    private static (string Name, Op Operator, object? Expected)? GetComparison(PowerShellWasmCommandContext context)
     {
-        foreach (var candidate in s_comparisons)
+        foreach (var (name, op) in s_comparisons)
         {
-            if (context.Parameters.TryGetValue(candidate.ParameterName, out var expected))
+            if (context.Parameters.ContainsKey(name))
             {
-                return candidate with { Expected = context.Parameters.GetValueOrDefault("Value", expected) };
+                var position = context.Parameters.ContainsKey("Property") ? 0 : 1;
+                return (name, op, context.Parameters.GetValueOrDefault("Value", context.Arguments.ElementAtOrDefault(position)));
             }
         }
-
-        return new("Truthy", "Truthy", CaseSensitive: false, Expected: null);
+        return null;
     }
 
-    private static bool Matches(object? value, WhereObjectComparison comparison, string separator) =>
-        comparison.OperatorName switch
-        {
-            "Truthy" => PowerShellWasmCommandUtilities.ToBoolean(value),
-            "EQ" => Compare(value, comparison.Expected, comparison.CaseSensitive) == 0,
-            "NE" => Compare(value, comparison.Expected, comparison.CaseSensitive) != 0,
-            "GE" => Compare(value, comparison.Expected, comparison.CaseSensitive) >= 0,
-            "GT" => Compare(value, comparison.Expected, comparison.CaseSensitive) > 0,
-            "LT" => Compare(value, comparison.Expected, comparison.CaseSensitive) < 0,
-            "LE" => Compare(value, comparison.Expected, comparison.CaseSensitive) <= 0,
-            "Like" or "NotLike" => WildcardMatch(value, comparison, separator),
-            "Match" => Regex.IsMatch(
-                PowerShellWasmCommandUtilities.ToInvariantString(value),
-                PowerShellWasmCommandUtilities.ToInvariantString(comparison.Expected),
-                RegexOptionsFor(comparison.CaseSensitive)),
-            "NotMatch" => !Regex.IsMatch(
-                PowerShellWasmCommandUtilities.ToInvariantString(value),
-                PowerShellWasmCommandUtilities.ToInvariantString(comparison.Expected),
-                RegexOptionsFor(comparison.CaseSensitive)),
-            "Contains" => Contains(value, comparison.Expected, comparison.CaseSensitive),
-            "NotContains" => !Contains(value, comparison.Expected, comparison.CaseSensitive),
-            "In" => Contains(comparison.Expected, value, comparison.CaseSensitive),
-            "NotIn" => !Contains(comparison.Expected, value, comparison.CaseSensitive),
-            _ => false
-        };
+    internal static IEnumerable<string> ComparisonNames =>
+        s_comparisons.Select(pair => pair.Name).Where(name => name is not ("ILike" or "INotLike"));
 
-    private static int Compare(object? left, object? right, bool caseSensitive)
-    {
-        if (!caseSensitive)
-        {
-            return PowerShellWasmCommandUtilities.CompareValues(left, right);
-        }
-
-        return PowerShellWasmCommandUtilities.TryToNumber(left, out var leftNumber) &&
-            PowerShellWasmCommandUtilities.TryToNumber(right, out var rightNumber)
-                ? leftNumber.CompareTo(rightNumber)
-                : string.Compare(
-                    PowerShellWasmCommandUtilities.ToInvariantString(left),
-                    PowerShellWasmCommandUtilities.ToInvariantString(right),
-                    StringComparison.Ordinal);
-    }
-
-    // ParserOps.LikeOperator returns a Boolean for scalars and a collection of matching strings for arrays.
-    // Where-Object tests that collection for truth. A single matching empty string is false; two are true.
-    // https://github.com/PowerShell/PowerShell/blob/16ac95d24d87c61a5d8300dae2d0619db06c555c/src/System.Management.Automation/engine/lang/parserutils.cs#L1128-L1171
-    private static bool WildcardMatch(object? value, WhereObjectComparison comparison, string separator)
-    {
-        var pattern = PowerShellWasmAstExecutor.ToExpandableString(comparison.Expected, separator);
-        var negate = comparison.OperatorName == "NotLike";
-        bool Match(string text) => PowerShellWasmWildcardPattern.IsMatch(text, pattern, comparison.CaseSensitive) != negate;
-        value = PowerShellWasmNoteProperties.ForEnumeration(value);
-        if (!PowerShellWasmAstExecutor.TryEnumerateCollectionOperatorOperand(value, out var items))
-            return Match(PowerShellWasmAstExecutor.ToExpandableString(value, separator));
-        var found = false;
-        var truthy = false;
-        foreach (var item in items)
-        {
-            var text = PowerShellWasmAstExecutor.ToExpandableString(item, separator);
-            if (!Match(text)) continue;
-            truthy = found || text.Length > 0;
-            found = true;
-        }
-        return truthy;
-    }
-
-    private static bool Contains(object? collection, object? value, bool caseSensitive) =>
-        Enumerate(collection).Any(item => Compare(item, value, caseSensitive) == 0);
-
-    private static IEnumerable<object?> Enumerate(object? value)
-    {
-        if (value is null)
-        {
-            yield break;
-        }
-
-        if (value is string)
-        {
-            yield return value;
-            yield break;
-        }
-
-        if (value is System.Collections.IEnumerable enumerable)
-        {
-            foreach (var item in enumerable)
-            {
-                yield return item;
-            }
-
-            yield break;
-        }
-
-        yield return value;
-    }
-
-    private static RegexOptions RegexOptionsFor(bool caseSensitive) =>
-        caseSensitive ? RegexOptions.CultureInvariant : RegexOptions.CultureInvariant | RegexOptions.IgnoreCase;
-
-    private static readonly WhereObjectComparison[] s_comparisons =
+    private static readonly (string Name, Op Operator)[] s_comparisons =
     [
-        new("EQ", "EQ", CaseSensitive: false, Expected: null),
-        new("CEQ", "EQ", CaseSensitive: true, Expected: null),
-        new("NE", "NE", CaseSensitive: false, Expected: null),
-        new("CNE", "NE", CaseSensitive: true, Expected: null),
-        new("GE", "GE", CaseSensitive: false, Expected: null),
-        new("CGE", "GE", CaseSensitive: true, Expected: null),
-        new("GT", "GT", CaseSensitive: false, Expected: null),
-        new("CGT", "GT", CaseSensitive: true, Expected: null),
-        new("LT", "LT", CaseSensitive: false, Expected: null),
-        new("CLT", "LT", CaseSensitive: true, Expected: null),
-        new("LE", "LE", CaseSensitive: false, Expected: null),
-        new("CLE", "LE", CaseSensitive: true, Expected: null),
-        new("Like", "Like", CaseSensitive: false, Expected: null),
-        new("ILike", "Like", CaseSensitive: false, Expected: null),
-        new("CLike", "Like", CaseSensitive: true, Expected: null),
-        new("NotLike", "NotLike", CaseSensitive: false, Expected: null),
-        new("INotLike", "NotLike", CaseSensitive: false, Expected: null),
-        new("CNotLike", "NotLike", CaseSensitive: true, Expected: null),
-        new("Match", "Match", CaseSensitive: false, Expected: null),
-        new("CMatch", "Match", CaseSensitive: true, Expected: null),
-        new("NotMatch", "NotMatch", CaseSensitive: false, Expected: null),
-        new("CNotMatch", "NotMatch", CaseSensitive: true, Expected: null),
-        new("Contains", "Contains", CaseSensitive: false, Expected: null),
-        new("CContains", "Contains", CaseSensitive: true, Expected: null),
-        new("NotContains", "NotContains", CaseSensitive: false, Expected: null),
-        new("CNotContains", "NotContains", CaseSensitive: true, Expected: null),
-        new("In", "In", CaseSensitive: false, Expected: null),
-        new("CIn", "In", CaseSensitive: true, Expected: null),
-        new("NotIn", "NotIn", CaseSensitive: false, Expected: null),
-        new("CNotIn", "NotIn", CaseSensitive: true, Expected: null)
+        ("EQ", Op.Equal),
+        ("CEQ", Op.CaseSensitiveEqual),
+        ("NE", Op.NotEqual),
+        ("CNE", Op.CaseSensitiveNotEqual),
+        ("GE", Op.GreaterThanOrEqual),
+        ("CGE", Op.CaseSensitiveGreaterThanOrEqual),
+        ("GT", Op.GreaterThan),
+        ("CGT", Op.CaseSensitiveGreaterThan),
+        ("LT", Op.LessThan),
+        ("CLT", Op.CaseSensitiveLessThan),
+        ("LE", Op.LessThanOrEqual),
+        ("CLE", Op.CaseSensitiveLessThanOrEqual),
+        ("Like", Op.Like),
+        ("ILike", Op.Like),
+        ("CLike", Op.CaseSensitiveLike),
+        ("NotLike", Op.NotLike),
+        ("INotLike", Op.NotLike),
+        ("CNotLike", Op.CaseSensitiveNotLike),
+        ("Match", Op.Match),
+        ("CMatch", Op.CaseSensitiveMatch),
+        ("NotMatch", Op.NotMatch),
+        ("CNotMatch", Op.CaseSensitiveNotMatch),
+        ("Contains", Op.Contains),
+        ("CContains", Op.CaseSensitiveContains),
+        ("NotContains", Op.NotContains),
+        ("CNotContains", Op.CaseSensitiveNotContains),
+        ("In", Op.In),
+        ("CIn", Op.CaseSensitiveIn),
+        ("NotIn", Op.NotIn),
+        ("CNotIn", Op.CaseSensitiveNotIn)
     ];
-
-    private sealed record WhereObjectComparison(string ParameterName, string OperatorName, bool CaseSensitive, object? Expected);
 }

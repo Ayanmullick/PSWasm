@@ -1,6 +1,15 @@
 import { dotnet } from "./_framework/dotnet.js";
 
 let runtimeExports;
+// Use a fixed locale for script comparisons regardless of the page's display language.
+let sensitiveOrder, insensitiveOrder;
+globalThis.pswasmCompareText = (left, right, caseSensitive) => {
+  const order = caseSensitive
+    ? (sensitiveOrder ??= new Intl.Collator("en-US", { caseFirst: "lower" }))
+    : (insensitiveOrder ??= new Intl.Collator("en-US", { sensitivity: "accent" }));
+  return order.compare(left, right);
+};
+
 const domEventRegistrations = new Map();
 const domStorageRegistrations = new Map();
 const azureAuthState = {

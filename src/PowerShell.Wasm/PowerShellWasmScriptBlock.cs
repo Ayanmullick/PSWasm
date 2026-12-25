@@ -2,7 +2,7 @@ using PSWasm.Language;
 
 namespace PSWasm;
 
-internal enum PowerShellWasmScriptBlockInvocation { Host, ForEachProcess, ForEachBeginEnd, WhereFilter, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate, ReplaceEvaluator, Validation }
+internal enum PowerShellWasmScriptBlockInvocation { Host, ForEachProcess, ForEachBeginEnd, WhereFilter, Collection, CalculatedProperty, Delegate, SplitPredicate, SwitchPredicate, ReplaceEvaluator, Validation, DelayBinding }
 
 public sealed class PowerShellWasmScriptBlock
 {
@@ -17,19 +17,20 @@ public sealed class PowerShellWasmScriptBlock
         IReadOnlyList<ParameterDeclarationAst> parameters,
         Func<PowerShellWasmCommandContext, bool, bool, IPowerShellWasmPipelineProcessor> createCommandProcessor,
         Func<object?, IReadOnlyDictionary<string, object?>?, PowerShellWasmScriptBlockInvocation, CancellationToken, ValueTask> invokeOutput,
-        string? sourceText = null)
+        ScriptBlockExpressionAst expression)
     {
         _invoke = invoke;
         _invokeResult = invokeResult;
         _createCommandProcessor = createCommandProcessor;
         _invokeOutput = invokeOutput;
         Parameters = parameters;
-        SourceText = sourceText;
+        Expression = expression;
     }
 
     internal IReadOnlyList<ParameterDeclarationAst> Parameters { get; }
-    internal bool UsesCmdletBinding { get; init; }
-    internal string? SourceText { get; }
+    internal ScriptBlockExpressionAst Expression { get; }
+    internal bool UsesCmdletBinding => Expression.Body.UsesCmdletBinding;
+    internal string? SourceText => Expression.SourceText;
 
     // A script block's string form is its body source, without its surrounding braces.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/lang/scriptblock.cs

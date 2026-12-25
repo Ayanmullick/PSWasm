@@ -1,137 +1,120 @@
+using System.Collections.Specialized;
 using System.Globalization;
 using System.Net;
+using System.Text;
+using PSWasm.Language;
 
 namespace PSWasm.Commands;
 
 internal sealed class ConvertToHtmlCommand : IPowerShellWasmPipelineCommand
 {
     public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput) =>
-        new PowerShellWasmBufferedProcessor(this, context, hasPipelineInput);
+        new Processor(context, hasPipelineInput);
 
     public IReadOnlyCollection<string> SwitchParameters => ["Fragment"];
 
-    private const string DefaultTitle = "HTML TABLE";
-
     public async ValueTask InvokeAsync(PowerShellWasmCommandContext context, CancellationToken cancellationToken)
     {
-        var input = GetInput(context).Where(static item => item is not null).ToArray();
-        var lines = CreateHtml(input, context, cancellationToken);
-        foreach (var line in lines)
-        {
-            await context.ExecutionContext.WriteOutputAsync(line, cancellationToken);
-        }
-
-        return;
+        var processor = CreateProcessor(context, context.PipelineInput.Count > 0);
+        await processor.BeginAsync(cancellationToken);
+        foreach (var record in context.PipelineInput) await processor.ProcessAsync(record, cancellationToken);
+        await processor.CompleteAsync(cancellationToken);
     }
 
-    private static IEnumerable<object?> GetInput(PowerShellWasmCommandContext context)
+    // Adapt ConvertToHtmlCommand's table lifecycle for browser-safe data fields. A table exists
+    // even with no input. The first record with resolved fields fixes the columns for all later rows.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/ConvertTo-Html.cs#L679-L745
+    private sealed class Processor(PowerShellWasmCommandContext context, bool hasPipelineInput) : IPowerShellWasmPipelineProcessor
     {
-        if (context.Parameters.TryGetValue("InputObject", out var inputObject))
+        private readonly bool _fragment = PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("Fragment"));
+        private readonly IReadOnlyList<string> _requested = PowerShellWasmCommandUtilities.GetPropertyNames(context);
+        private string[] _columns = [];
+
+        private ValueTask Write(string line, CancellationToken token) => context.ExecutionContext.WriteOutputAsync(line, token);
+
+        public async ValueTask BeginAsync(CancellationToken token)
         {
-            return PowerShellWasmCommandUtilities.EnumerateInput([inputObject]);
+            if (!_fragment)
+            {
+                await Write("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"  \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">", token);
+                await Write("<html xmlns=\"http://www.w3.org/1999/xhtml\">", token);
+                await Write("<head>", token);
+                if (context.Parameters.ContainsKey("Head"))
+                {
+                    foreach (var line in GetStringValues(context, "Head")) await Write(line, token);
+                }
+                else await Write($"<title>{context.GetString("Title") ?? "HTML TABLE"}</title>", token);
+                await Write("</head><body>", token);
+                foreach (var line in GetStringValues(context, "Body")) await Write(line, token);
+            }
+
+            foreach (var line in GetStringValues(context, "PreContent")) await Write(line, token);
+            await Write("<table>", token);
         }
 
-        if (context.PipelineInput.Count > 0)
+        public async ValueTask ProcessAsync(object? record, CancellationToken token)
         {
-            return PowerShellWasmCommandUtilities.EnumeratePipelineValues(context.PipelineInput);
+            token.ThrowIfCancellationRequested();
+            var item = PowerShellWasmPipelineValue.Unwrap(record);
+            if (hasPipelineInput && context.Parameters.ContainsKey("InputObject"))
+            {
+                await context.ExecutionContext.WritePipelineBindingErrorAsync("InputObjectNotBound,Microsoft.PowerShell.Commands.ConvertToHtmlCommand",
+                    "ParameterBindingException", "The input object cannot be bound to any parameters for the command either because the command does not take pipeline input " +
+                    "or the input and its properties do not match any of the parameters that take pipeline input.", item, token);
+                return;
+            }
+            if (item is null || PowerShellWasmOutput.IsNoOutput(item)) return;
+            if (_columns.Length == 0)
+            {
+                _columns = _requested.Count == 0 ? Columns(item, "*") : _requested.SelectMany(name => Columns(item, name)).ToArray();
+                if (_columns.Length == 0) return;
+
+                await Write("<colgroup>" + string.Concat(_columns.Select(static _ => "<col/>")) + "</colgroup>", token);
+                // Also encode field names: a browser can render headers from untrusted JSON and CSV.
+                await Write("<tr>" + string.Concat(_columns.Select(static name => $"<th>{WebUtility.HtmlEncode(name)}</th>")) + "</tr>", token);
+            }
+
+            var row = new StringBuilder("<tr>");
+            foreach (var name in _columns)
+            {
+                object? value;
+                if (item is OrderedDictionary) PowerShellWasmCommandUtilities.TryGetAdaptedProperty(item, name, out value);
+                else if (item is PowerShellWasmCustomObject fields) fields.TryGetValue(name, out value);
+                else SelectObjectCommand.TryReadExpansion(item, name, out value);
+                var text = Convert.ToString(PowerShellWasmOutput.AsNull(value), CultureInfo.InvariantCulture);
+                row.Append("<td>").Append(WebUtility.HtmlEncode(text)).Append("</td>");
+            }
+            await Write(row.Append("</tr>").ToString(), token);
         }
 
-        return context.Arguments.Count > 0 ? PowerShellWasmCommandUtilities.EnumerateInput(context.Arguments) : [];
-    }
-
-    private static IReadOnlyList<string> CreateHtml(
-        IReadOnlyList<object?> input,
-        PowerShellWasmCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        var fragment = PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("Fragment"));
-        var lines = new List<string>();
-        if (!fragment)
+        private static string[] Columns(object item, string pattern)
         {
-            lines.Add("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"  \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">");
-            lines.Add("<html xmlns=\"http://www.w3.org/1999/xhtml\">");
-            lines.Add("<head>");
-            AddHead(lines, context);
-            lines.Add("</head><body>");
-            lines.AddRange(GetStringValues(context, "Body"));
+            // -InputObject binds an array as one object. Ordered dictionaries expose their
+            // collection properties, unlike hashtables whose string keys become columns.
+            string[]? adapted = item switch
+            {
+                Array => ["Length", "LongLength", "Rank", "SyncRoot", "IsReadOnly", "IsFixedSize", "IsSynchronized", "Count"],
+                OrderedDictionary => ["Count", "IsReadOnly", "Keys", "Values", "IsFixedSize", "SyncRoot", "IsSynchronized"],
+                _ => null
+            };
+            return adapted is null ? SelectObjectCommand.ResolveExpansion(item, pattern, int.MaxValue)
+                : adapted.Where(name => PowerShellWasmWildcardPattern.IsMatch(name, pattern, caseSensitive: false)).ToArray();
         }
 
-        lines.AddRange(GetStringValues(context, "PreContent"));
-        lines.AddRange(CreateTable(input, context, cancellationToken));
-        lines.AddRange(GetStringValues(context, "PostContent"));
-
-        if (!fragment)
+        public async ValueTask CompleteAsync(CancellationToken token)
         {
-            lines.Add("</body></html>");
+            if (!hasPipelineInput && context.Parameters.TryGetValue("InputObject", out var input))
+                await ProcessAsync(input, token);
+            await Write("</table>", token);
+            foreach (var line in GetStringValues(context, "PostContent")) await Write(line, token);
+            if (!_fragment) await Write("</body></html>", token);
         }
-
-        return lines;
-    }
-
-    private static void AddHead(List<string> lines, PowerShellWasmCommandContext context)
-    {
-        var head = GetStringValues(context, "Head").ToArray();
-        if (head.Length > 0)
-        {
-            lines.AddRange(head);
-            return;
-        }
-
-        lines.Add($"<title>{context.GetString("Title") ?? DefaultTitle}</title>");
-    }
-
-    private static IReadOnlyList<string> CreateTable(
-        IReadOnlyList<object?> input,
-        PowerShellWasmCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        var properties = GetPropertyNames(context);
-        if (properties.Count == 0)
-        {
-            properties = FormatCommandUtilities.GetPropertyNames(input);
-        }
-
-        var lines = new List<string>
-        {
-            "<table>",
-            "<colgroup>" + string.Concat(properties.Select(static _ => "<col/>")) + "</colgroup>",
-            "<tr>" + string.Concat(properties.Select(static property => $"<th>{HtmlEncode(property)}</th>")) + "</tr>"
-        };
-
-        foreach (var item in input)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            lines.Add("<tr>" + string.Concat(properties.Select(property =>
-                $"<td>{HtmlEncode(FormatCommandUtilities.FormatCell(FormatCommandUtilities.GetPropertyValue(item, property)))}</td>")) + "</tr>");
-        }
-
-        lines.Add("</table>");
-        return lines;
-    }
-
-    private static IReadOnlyList<string> GetPropertyNames(PowerShellWasmCommandContext context)
-    {
-        if (!context.Parameters.TryGetValue("Property", out var property))
-        {
-            return [];
-        }
-
-        return PowerShellWasmCommandUtilities.GetPropertyNames(context);
     }
 
     private static IEnumerable<string> GetStringValues(PowerShellWasmCommandContext context, string parameterName)
     {
-        if (!context.Parameters.TryGetValue(parameterName, out var value))
-        {
-            yield break;
-        }
-
+        if (!context.Parameters.TryGetValue(parameterName, out var value)) yield break;
         foreach (var item in PowerShellWasmCommandUtilities.EnumerateInput([value]))
-        {
             yield return Convert.ToString(item, CultureInfo.InvariantCulture) ?? string.Empty;
-        }
     }
-
-    private static string HtmlEncode(string value) =>
-        WebUtility.HtmlEncode(value);
 }

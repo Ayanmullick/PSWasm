@@ -67,7 +67,15 @@ The `AzAuth` flavor adds user-delegated Entra authentication and authenticated A
 
 PSWasm targets the latest PowerShell LTS for its browser-safe language features. For example, `'C'..'A'` produces the characters C, B, A. If a hashtable has a key named `Count`, `$map.Count` reads that key and `$map.psbase.Count` gives the number of entries. See [Language Support](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support) for the supported semantics and [Build and Validation](https://github.com/Ayanmullick/PSWasm/wiki/Build-and-Validation#native-powershell-lts-parity) for the native, managed, and WebAssembly comparison procedure.
 
+The [score example](samples/BrowserHost/wwwroot/index.html#score-csv) uses `-Score { $_ * 10 }` to transform each input before the function runs its `process` block. It returns CSV text that a page can display or offer for download. See [pipeline functions](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#pipeline-functions) for the binding rules.
+
+The [CSV import example](samples/BrowserHost/wwwroot/index.html#import-rows) converts scores to integers and keeps invalid scores as `null`. The [ID extraction example](samples/BrowserHost/wwwroot/index.html#extract-ids) uses `ForEach-Object` to skip incomplete codes and count the errors. See [object pipeline commands](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#object-pipeline-commands).
+
+For text IDs, `('2','02','10' | Sort-Object -Unique) -join ','` returns `02,10,2`. To sort by numeric value, use `Sort-Object { [int]$_ }`. Use `-CaseSensitive` with `Sort-Object` or `Group-Object` to keep `sku` and `SKU` distinct. See [object pipeline commands](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#object-pipeline-commands) for filtering, grouping, and measuring records.
+
 When reading a JSON response, use `ConvertFrom-Json -AsHashtable` to preserve keys such as `id` and `ID` separately. Add `-DateKind String` to keep timestamps exactly as the API supplied them. [JSON import examples](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#importing-json).
+
+The [BrowserHost label example](samples/BrowserHost/wwwroot/index.html) uses `.GetNewClosure()` to keep a title after a function returns, counts words with `Measure-Object -Word`, and exports a single card with `ConvertTo-Json -AsArray`. See [capturing a value](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#capturing-a-value).
 
 Use static parameter sets when a browser function accepts a page number or a title. In the BrowserHost example, `[ValidateRange(1,100)][int]$Number` accepts the text `'12'` in a splat and rejects page `101` before the function body runs. [Example source](samples/BrowserHost/wwwroot/index.html) · [Parameter declarations](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#parameter-declarations).
 
@@ -81,7 +89,9 @@ Use a split limit to keep the rest of a field intact. For example, `'key=a=b' -s
 
 Use `[int]$Count = 1` to retain a variable's type across later assignments. See [typed variables](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#typed-variables) for conversion, arrays, scope, and assignment results. Compound and chained assignments can also capture output from a command, pipeline, or `if` statement. See the [assignment examples](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#member-and-index-assignment).
 
-Use `$local:Name`, `$script:Name`, `$global:Name`, or `$private:Name` to select variable scope explicitly. See [variable scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#variable-scope) for visibility, session lifetime, and variable-command `-Scope` arguments.
+Use `$local:Name`, `$script:Name`, `$global:Name`, or `$private:Name` to select variable scope explicitly. For a counter shared by page functions, initialize `$script:Count = 0` and update it with `$script:Count += 1`. See [variable scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#variable-scope) for child scopes, session lifetime, and variable-command `-Scope` arguments.
+
+Use `Set-Variable PageLimit 10 -Option ReadOnly` to prevent accidental reassignment. A forced update preserves the protection. See [variable options](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#variable-options) for examples and the difference between protecting a variable and changing an item it contains.
 
 Functions also support `local:`, `script:`, `global:`, and `private:` declarations and calls. See [function scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#function-scope) for visibility and shared-session behavior.
 
@@ -97,17 +107,21 @@ Use `[ordered]@{...}` when dictionary insertion order matters. Ordinary hashtabl
 
 Array and string indexing supports negative positions and slices. See [indexing and slices](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#indexing-and-slices) for result shape, missing values, and character results. Use `${item}?.Name` or `${items}?[0]` for [null-conditional access](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#operators), parenthesized when passed to commands. Inline block comments after member names are supported; see [comments and line continuation](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#authoring-syntax) for placement rules.
 
-Use `$Rows.Name` or `('one','two').ToUpperInvariant()` to access members across a collection. See [collection member access](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#collection-member-access) for nested collections, result shape, and supported methods.
+Use `$Rows.Name` or `('one','two').ToUpperInvariant()` to access members across a collection. Use `$Rows[0].PSObject.Properties.Name` to discover the column names in a JSON or CSV record. See [collection member access](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#collection-member-access) for nested collections, result shape, and supported methods.
 
-Use `.ForEach()` to transform items or access their members, and `.Where()` to filter, limit, or split a collection. See [collection iteration and filtering](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#collection-iteration-and-filtering) for overloads, modes, and result shape.
+Use `.ForEach()` to transform items and `.Where()` to filter, limit, or split a collection. After `Select-Object -ExpandProperty`, you can [update fields attached to names](samples/BrowserHost/wwwroot/index.html#expanded-fields) or [change keys in a shared hashtable](samples/BrowserHost/wwwroot/index.html#expanded-hashtables). See [collection iteration and filtering](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#collection-iteration-and-filtering) for overloads, errors, and result shape.
 
 Use `Select-Object -First` to stop a pipeline after the requested input, or add `-Wait` to consume the remaining input. To list a group's members with the team name attached to each one, use `Select-Object -ExpandProperty Members -Property Team`. See [object pipeline commands](https://github.com/Ayanmullick/PSWasm/wiki/Browser-Commands#object-pipeline-commands).
+
+To show a leaderboard, use `$rows | Sort-Object Score -Descending -Top 3 | Select-Object Name,Score`. The [browser sample](samples/BrowserHost/wwwroot/index.html) also shows how to exclude fields with a splatted parameter and total the selected scores with `Measure-Object -AllStats`.
 
 Use `$_` or `$PSItem` for the current item in pipeline callbacks; `param($Item)` does not receive that item implicitly. See [callback parameters, input, and scope](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#pipeline-callback-scope).
 
 Use `$?`, `&&`, and `||` to inspect execution status and recover from failures. See [execution status and error handling](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#execution-status) for command boundaries, retained errors, and the supported subset.
 
 Use typed `catch` clauses to select handlers, `finally` for cleanup, and `throw` to raise or rethrow errors. See [error handling](https://github.com/Ayanmullick/PSWasm/wiki/Language-Support#error-handling) for supported exception types, handler selection, and browser-safe error descriptors.
+
+For [whole-number form fields](samples/BrowserHost/wwwroot/index.html#whole-quantities), use `[int]::Parse($text)` to reject fractional input. A cast such as `[int]'1.5'` rounds to `2`. Convert numeric text before using `++` or `--`. Inside `catch`, `"$_"` gives the message. Use `$_.FullyQualifiedErrorId` and `$_.CategoryInfo.Category` to decide how to respond.
 
 PSWasm does not provide the full desktop/server PowerShell host. Providers, native processes, profiles, remoting, jobs, unrestricted filesystem access, module autoloading, and arbitrary .NET reflection are outside its browser-safe scope.
 

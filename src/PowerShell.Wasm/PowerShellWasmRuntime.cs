@@ -31,6 +31,7 @@ public sealed class PowerShellWasmRuntime
         RegisterCommand("Connect-AzAccount", new ConnectAzAccountCommand(azureAuthHost));
 #endif
         RegisterCommand("ConvertFrom-Csv", new ConvertFromCsvCommand());
+        RegisterCommand("ConvertTo-Csv", new ConvertToCsvCommand());
         RegisterCommand("ConvertFrom-Json", new ConvertFromJsonCommand());
         RegisterCommand("ConvertTo-Html", new ConvertToHtmlCommand());
         RegisterCommand("ConvertTo-Json", new ConvertToJsonCommand());
@@ -134,7 +135,7 @@ public sealed class PowerShellWasmRuntime
         _executionContext.ClearOutput();
         var ast = Parse(script);
         var executor = new PowerShellWasmAstExecutor(_executionContext, _commands);
-        using var validation = _executionContext.WithScriptValidator(executor);
+        using var scope = _executionContext.WithExecutor(executor);
         await executor.ExecuteAsync(ast, cancellationToken);
         return new PowerShellWasmResult([.. _executionContext.Records]);
     }

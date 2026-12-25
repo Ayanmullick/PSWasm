@@ -2,20 +2,19 @@ using PSWasm;
 
 var runtime = new PowerShellWasmRuntime();
 
-await ExpectLinesAsync(runtime, """
-Get-Command Invoke-WebRequest
-Get-Command Invoke-RestMethod
-Get-Command Connect-AzAccount
-Get-Command Get-AzAccessToken
-Get-Command Invoke-AzRestMethod
-Get-Command Invoke-AzRest
-Get-Command New-DomSession
-Get-Command Register-DomEvent
-Get-Command Set-DomHtml
-'optional commands excluded'
-""", [
-    "optional commands excluded"
-]);
+// An exact Get-Command lookup for a missing command emits a nonterminating error.
+string[] excluded = [
+    "Invoke-WebRequest", "Invoke-RestMethod", "Connect-AzAccount", "Get-AzAccessToken",
+    "Invoke-AzRestMethod", "Invoke-AzRest", "New-DomSession", "Register-DomEvent", "Set-DomHtml"
+];
+foreach (var name in excluded)
+{
+    var records = (await runtime.ExecuteAsync($"Get-Command {name}; 'continued'")).Records;
+    if (records.Count != 2 || records[0].Stream != "Error" ||
+        !records[0].Text.StartsWith($"The term '{name}' is not recognized", StringComparison.Ordinal) ||
+        records[1].Stream != "Output" || records[1].Text != "continued")
+        Fail($"Expected a nonterminating Get-Command error for '{name}' in core.");
+}
 
 await ExpectLinesAsync(runtime, """
 Get-Command ConvertTo-Html | Select-Object -ExpandProperty Name

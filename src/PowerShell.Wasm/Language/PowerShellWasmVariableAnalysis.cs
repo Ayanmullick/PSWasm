@@ -11,6 +11,7 @@ internal sealed class PowerShellWasmVariableAnalysis
     {
         internal LocalSlots() : base(StringComparer.OrdinalIgnoreCase) { }
         internal HashSet<CastExpressionAst> PossiblyUnassignedReads { get; } = new(ReferenceEqualityComparer.Instance);
+        internal HashSet<ExpressionAst>? CompoundValues { get; set; }
     }
 
     private sealed class Block
@@ -32,6 +33,7 @@ internal sealed class PowerShellWasmVariableAnalysis
     private Block _current;
     private readonly Stack<(string? Label, Block Break, Block Continue)> _loops = new();
     private readonly HashSet<string> _dynamic = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<ExpressionAst>? _compoundValues;
     private bool _disabled;
 
     private PowerShellWasmVariableAnalysis() => _current = _entry;
@@ -53,6 +55,7 @@ internal sealed class PowerShellWasmVariableAnalysis
     {
         var types = new LocalSlots();
         if (_disabled) return types;
+        types.CompoundValues = _compoundValues;
         var visited = new HashSet<Block>();
         var blocks = new List<Block>();
         void Visit(Block block)
@@ -152,14 +155,23 @@ internal sealed class PowerShellWasmVariableAnalysis
         foreach (var statement in script.Statements) Statement(statement);
     }
 
+    // VariableAnalysis assigns the target a local slot after visiting the RHS. Keep the expression
+    // identity so a callback running in this frame cannot inherit the caller's optimized assignment.
+    // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/parser/VariableAnalysis.cs#L1510-L1565
+    private void CompoundValue(ExpressionAst value)
+    {
+        (_compoundValues ??= new(ReferenceEqualityComparer.Instance)).Add(value);
+        Expression(value);
+    }
+
     private void Statement(StatementAst statement)
     {
         switch (statement)
         {
             case AssignmentStatementAst s: Expression(s.Value); Write(s.VariableName); break;
             case SettableAssignmentStatementAst s: Expression(s.Value); Target(s.Target); break;
-            case CompoundAssignmentStatementAst s: Expression(s.Value); Write(s.VariableName); break;
-            case SettableCompoundAssignmentStatementAst s: Expression(s.Value); Target(s.Target); break;
+            case CompoundAssignmentStatementAst s: CompoundValue(s.Value); Write(s.VariableName); break;
+            case SettableCompoundAssignmentStatementAst s: CompoundValue(s.Value); Target(s.Target); break;
             case ParallelAssignmentStatementAst s: Expression(s.Value); foreach (var name in s.VariableNames) Write(name); break;
             case VariableIncrementStatementAst s: LocalName(s.VariableName); break;
             case SettableIncrementStatementAst s: Expression(s.Target); break;
@@ -311,8 +323,8 @@ internal sealed class PowerShellWasmVariableAnalysis
             case VariableExpressionAst e: LocalName(e.Name); break;
             case AssignmentExpressionAst e: Expression(e.Value); Write(e.VariableName); break;
             case SettableAssignmentExpressionAst e: Expression(e.Value); Target(e.Target); break;
-            case CompoundAssignmentExpressionAst e: Expression(e.Value); Write(e.VariableName); break;
-            case SettableCompoundAssignmentExpressionAst e: Expression(e.Value); Target(e.Target); break;
+            case CompoundAssignmentExpressionAst e: CompoundValue(e.Value); Write(e.VariableName); break;
+            case SettableCompoundAssignmentExpressionAst e: CompoundValue(e.Value); Target(e.Target); break;
             case ParallelAssignmentExpressionAst e: Expression(e.Value); foreach (var name in e.VariableNames) Write(name); break;
             case ParenthesizedExpressionAst e: Expression(e.Expression); break;
             case RedirectedExpressionAst e: Expression(e.Expression); break;

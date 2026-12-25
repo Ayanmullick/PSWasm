@@ -8,10 +8,13 @@ internal abstract class NameParameterCommand(string command, bool mandatory = fa
 {
     public virtual IReadOnlyCollection<string> SwitchParameters => [];
 
-    public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput)
+    public virtual IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput)
     {
         var names = GetNameArguments(context);
         var bound = new DelegatePowerShellWasmCommand((invocation, token) => InvokeBoundAsync(invocation, names, token));
+        if (hasPipelineInput && (command is "Get-Variable" or "Clear-Variable" or "Remove-Variable" ||
+            command == "Set-Variable" && names.Length == 0))
+            return new PowerShellWasmPerRecordProcessor(bound, context, true);
         return new PowerShellWasmBufferedProcessor(bound, context, hasPipelineInput);
     }
 
@@ -23,7 +26,7 @@ internal abstract class NameParameterCommand(string command, bool mandatory = fa
     // Get-Command/Get-Variable apply ValidateNotNullOrEmpty to Name. The modifying variable cmdlets
     // use mandatory string[] binding, which distinguishes a null, an empty string, and an empty array.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderBase.cs#L688-L818
-    private string[] GetNameArguments(PowerShellWasmCommandContext context)
+    protected string[] GetNameArguments(PowerShellWasmCommandContext context)
     {
         var result = new List<string>();
         var named = context.Parameters.TryGetValue("Name", out var name);
@@ -35,16 +38,8 @@ internal abstract class NameParameterCommand(string command, bool mandatory = fa
 
         void Add(object? value)
         {
-            if (PowerShellWasmOutput.AsNull(value) is null) throw InvalidName("Null", "null", scalarNull: true);
-            var start = result.Count;
-            foreach (var item in PowerShellWasmOutput.Enumerate(value))
-            {
-                if (item is null) throw InvalidName("Null", "null");
-                var text = PowerShellWasmCommandUtilities.ToInvariantString(item);
-                if (text.Length == 0) throw InvalidName("EmptyString", "an empty string");
-                result.Add(text);
-            }
-            if (result.Count == start) throw InvalidName("EmptyArray", "an empty array");
+            if (AddNames(value, result) is { } invalid)
+                throw InvalidName(invalid.Kind, invalid.Description, PowerShellWasmOutput.AsNull(value) is null);
         }
 
         Exception InvalidName(string kind, string description, bool scalarNull = false)
@@ -60,9 +55,23 @@ internal abstract class NameParameterCommand(string command, bool mandatory = fa
                 new InvalidOperationException(reason), "System.Management.Automation.ValidationMetadataException");
         }
     }
+
+    protected static (string Kind, string Description)? AddNames(object? value, List<string> result)
+    {
+        if (PowerShellWasmOutput.AsNull(value) is null) return ("Null", "null");
+        var start = result.Count;
+        foreach (var item in PowerShellWasmOutput.Enumerate(value))
+        {
+            if (item is null) return ("Null", "null");
+            var text = PowerShellWasmCommandUtilities.ToInvariantString(item);
+            if (text.Length == 0) return ("EmptyString", "an empty string");
+            result.Add(text);
+        }
+        return result.Count == start ? ("EmptyArray", "an empty array") : null;
+    }
 }
 
-internal static class PowerShellWasmCommandUtilities
+internal static partial class PowerShellWasmCommandUtilities
 {
     public static IEnumerable<object?> EnumerateInput(IReadOnlyList<object?> input)
     {
@@ -105,6 +114,63 @@ internal static class PowerShellWasmCommandUtilities
         return context.Arguments.OfType<PowerShellWasmScriptBlock>().FirstOrDefault();
     }
 
+    // ParameterBinderBase coerces a supplied value before running the range validator. Keep null distinct from zero.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderBase.cs#L460-L509
+    internal static int BindInt32(PowerShellWasmCommandContext context, string name, object? value, string command,
+        string commandType, Language.ParameterValidationRule? range)
+    {
+        value = PowerShellWasmOutput.AsNull(Language.PowerShellWasmNoteProperties.Base(value));
+        int? number = null;
+        if (value is not null)
+        {
+            if (value is System.Collections.IList)
+            {
+                const string reason = "Specified method is not supported.";
+                var message = $"Cannot convert '{value.GetType()}' to the type 'System.Int32' required by parameter '{name}'. {reason}";
+                throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingException",
+                    "CannotConvertArgument", "InvalidArgument", message, new NotSupportedException(reason), "System.NotSupportedException");
+            }
+            try { number = (int)Language.PowerShellWasmAstExecutor.CastValue("int", value)!; }
+            catch (Exception error) when (error is InvalidOperationException or InvalidCastException or FormatException or OverflowException)
+            {
+                var reason = value is DateTime date
+                    ? $"Cannot convert value \"{date.ToString(CultureInfo.CurrentCulture)}\" to type \"System.Int32\". Error: \"Invalid cast from 'DateTime' to 'Int32'.\""
+                    : Language.PowerShellWasmAstExecutor.PrimitiveCastDiagnostic(value, "System.Int32", error.GetBaseException()).Message;
+                throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingException",
+                    "CannotConvertArgumentNoMessage", "InvalidArgument", $"Cannot bind parameter '{name}'. {reason}",
+                    new InvalidCastException(reason), Language.PowerShellWasmExceptionTypes.InvalidCast);
+            }
+        }
+
+        if (range?.Validate(number) is { } failure)
+            throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingValidationException",
+                "ParameterArgumentValidationError", "InvalidData", $"Cannot validate argument on parameter '{name}'. {failure}",
+                new InvalidOperationException(failure), "System.Management.Automation.ValidationMetadataException");
+        return number.GetValueOrDefault();
+    }
+
+    // ParameterBinderBase treats a supplied null as a present switch and rejects string truthiness.
+    // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/ParameterBinderBase.cs#L1085-L1166
+    // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/ParameterBinderBase.cs#L1378-L1383
+    public static bool BindSwitch(PowerShellWasmCommandContext context, string name, string command, string commandType)
+    {
+        if (!context.Parameters.TryGetValue(name, out var value)) return false;
+        value = PowerShellWasmOutput.AsNull(Language.PowerShellWasmNoteProperties.Base(value));
+        if (value is null) return true;
+        if (value is bool or Language.PowerShellWasmSwitchParameter ||
+            (Language.PowerShellWasmAstExecutor.IsComparisonNumber(value) && value is not System.Numerics.BigInteger))
+            return ToBoolean(value);
+        var typeName = Language.PowerShellWasmDotNetBridge.GetKnownRuntimeTypeName(value) ?? value.GetType().FullName;
+        throw context.ExecutionContext.CreateCmdletException(command, commandType, "ParameterBindingException",
+            "CannotConvertArgument", "InvalidArgument",
+            $"Cannot convert '{typeName}' to the type 'System.Management.Automation.SwitchParameter' required by parameter '{name}'. ");
+    }
+
+    public static Exception DuplicateParameter(PowerShellWasmExecutionContext context, string name, string command, string commandType) =>
+        context.CreateCmdletException(command, commandType, "ParameterBindingException", "ParameterAlreadyBound",
+            "InvalidArgument", $"Cannot bind parameter because parameter '{name}' is specified more than once. " +
+            "To provide multiple values to parameters that can accept multiple values, use the array syntax. For example, \"-parameter value1,value2,value3\".");
+
     public static bool ToBoolean(object? value)
     {
         value = Language.PowerShellWasmNoteProperties.Base(PowerShellWasmOutput.AsNull(PowerShellWasmPipelineValue.Unwrap(value)));
@@ -115,6 +181,7 @@ internal static class PowerShellWasmCommandUtilities
             Language.PowerShellWasmSwitchParameter flag => flag.IsPresent,
             char character => character != '\0',
             System.Text.RegularExpressions.RegexOptions options => options != System.Text.RegularExpressions.RegexOptions.None,
+            ScopedItemOptions options => options != ScopedItemOptions.None,
             byte or sbyte or short or ushort or int or uint or long or ulong or float or double =>
                 Convert.ToDouble(value, CultureInfo.InvariantCulture) != 0,
             decimal decimalValue => decimalValue != 0,
@@ -204,9 +271,11 @@ internal static class PowerShellWasmCommandUtilities
         {
             string => ["Length"],
             Dictionary<string, object?> => [],
+            System.Collections.Specialized.OrderedDictionary => ["Count", "IsReadOnly", "Keys", "Values", "IsFixedSize", "SyncRoot", "IsSynchronized"],
+            System.Collections.Hashtable => ["IsReadOnly", "IsFixedSize", "IsSynchronized", "Keys", "Values", "SyncRoot", "Count"],
             System.Collections.IDictionary => ["Count", "Keys", "Values", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
             System.Collections.DictionaryEntry => ["Name", "Key", "Value"],
-            Array => ["Count", "Length", "LongLength", "Rank", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
+            Array => ["Length", "LongLength", "Rank", "SyncRoot", "IsReadOnly", "IsFixedSize", "IsSynchronized", "Count"],
             System.Collections.IList => ["Count", "Capacity", "IsReadOnly", "IsFixedSize", "IsSynchronized", "SyncRoot"],
             Language.PowerShellWasmSwitchParameter => ["IsPresent"],
             Language.PowerShellWasmDotNetType => ["Name", "FullName"],
@@ -232,6 +301,21 @@ internal static class PowerShellWasmCommandUtilities
         }
         return Language.PowerShellWasmAstExecutor.TryGetCollectionProperty(source, name, out value);
     }
+
+    // LanguagePrimitives.Compare uses linguistic ordering. The compact browser build has no ICU
+    // data in the .NET runtime, so it uses the browser's collator for the same comparison.
+    // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/LanguagePrimitives.cs#L779-L819
+    internal static int CompareText(string left, string right, bool caseSensitive)
+    {
+        if (left == right) return 0;
+        if (OperatingSystem.IsBrowser()) return CompareBrowserText(left, right, caseSensitive);
+        return CultureInfo.InvariantCulture.CompareInfo.Compare(left, right,
+            caseSensitive ? CompareOptions.None : CompareOptions.IgnoreCase);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("browser")]
+    [System.Runtime.InteropServices.JavaScript.JSImport("globalThis.pswasmCompareText")]
+    private static partial int CompareBrowserText(string left, string right, bool caseSensitive);
 
     public static int CompareValues(object? left, object? right)
     {

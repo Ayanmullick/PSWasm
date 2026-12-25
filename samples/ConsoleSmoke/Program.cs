@@ -114,7 +114,7 @@ First-Matches @(1,2,3,4)
 @('b','a','b') |
     Group-Object |
     Sort-Object Name |
-    Select-Object Count Name |
+    Select-Object Count,Name |
     ConvertTo-Json -Compress
 @{Name='one'; Value=1} | Out-String
 $EchoParams = @{Message= 'from host'; Prefix= $env:DemoPrefix}

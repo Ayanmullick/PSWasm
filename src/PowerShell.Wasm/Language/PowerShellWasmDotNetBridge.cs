@@ -161,7 +161,8 @@ internal static class PowerShellWasmDotNetBridge
         throw new InvalidOperationException($"Type literal [{typeName}] is not available in this browser-safe runtime.");
     }
 
-    internal static bool TryConstruct(string typeName, IReadOnlyList<object?> arguments, out object? value)
+    internal static bool TryConstruct(string typeName, IReadOnlyList<object?> arguments,
+        PowerShellWasmExecutionContext context, out object? value)
     {
         value = null;
         if (!TryResolveTypeName(typeName, out var fullName))
@@ -189,7 +190,14 @@ internal static class PowerShellWasmDotNetBridge
 
         if (IsGenericListType(fullName))
         {
-            value = ConstructGenericList(fullName, arguments);
+            // New-Object wraps failures from the same constructor overloads as ::new().
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/New-Object.cs#L74-L93
+            try { value = InvokeGenericListConstructor(fullName, arguments, context, "List`1"); }
+            catch (InvalidOperationException error)
+            {
+                throw context.CreateStatementError(PowerShellWasmExceptionTypes.MethodInvocation, error.Message,
+                    "ConstructorInvokedThrowException,Microsoft.PowerShell.Commands.NewObjectCommand", error);
+            }
             return true;
         }
 
@@ -294,8 +302,7 @@ internal static class PowerShellWasmDotNetBridge
 
         if (IsGenericListType(fullName))
         {
-            value = input is null || GenericListTypeMatches(fullName, input)
-                ? input : ConstructGenericList(fullName, EnumerateForCollection(input).ToArray());
+            value = CastGenericList(fullName, input, " ", null);
             return true;
         }
 
@@ -404,9 +411,11 @@ internal static class PowerShellWasmDotNetBridge
             value = Enum.Parse<RegexOptions>(memberName, ignoreCase: true);
             return true;
         }
-        if (type.FullName == RegexType && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
+        if ((type.FullName == "System.Int32" && memberName.Equals("Parse", StringComparison.OrdinalIgnoreCase)) ||
+            (type.FullName == RegexType && IsMember(memberName, "new", "IsMatch", "Replace")) ||
+            (type.FullName == StringType && memberName.Equals("Join", StringComparison.OrdinalIgnoreCase)))
         {
-            value = new PowerShellWasmDotNetMethod(RegexType, memberName, null, IsStatic: true);
+            value = new PowerShellWasmDotNetMethod(type.FullName, memberName, null, IsStatic: true);
             return true;
         }
 
@@ -437,7 +446,8 @@ internal static class PowerShellWasmDotNetBridge
             value = new PowerShellWasmSwitchParameter(true);
             return true;
         }
-        if ((type.FullName is HashtableType or OrderedDictionaryType or SwitchParameterType or ArrayListType) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
+        if ((type.FullName is HashtableType or OrderedDictionaryType or SwitchParameterType or ArrayListType ||
+             IsGenericListType(type.FullName)) && memberName.Equals("new", StringComparison.OrdinalIgnoreCase))
         {
             value = new PowerShellWasmDotNetMethod(type.FullName, memberName, null, IsStatic: true);
             return true;
@@ -599,6 +609,46 @@ internal static class PowerShellWasmDotNetBridge
         record.TypeName is "System.Management.Automation.WarningRecord" or "System.Management.Automation.VerboseRecord"
             or "System.Management.Automation.DebugRecord";
 
+    private static readonly string[] StringMethods =
+        ["StartsWith", "ToString", "Replace", "Split", "Substring", "ToLower", "ToLowerInvariant", "ToUpper", "ToUpperInvariant", "Trim"];
+
+    // Native member matching considers overload families outside the browser allowlist. Keep
+    // these overlapping string names ONLY for ambiguity diagnostics, never for invocation.
+    private static readonly string[] StringConflicts =
+        ["ReplaceLineEndings", "TrimStart", "TrimEnd", "ToSByte", "ToUInt16", "ToUInt32", "ToUInt64", "ToSingle"];
+
+    // Member-name patterns search only known candidates. Check the target's usual allowlist before
+    // returning a match, including for methods shared by several different kinds of collection.
+    private static readonly string[] OtherMethods =
+    [
+        "GetType", "ToString", "GetEnumerator", "Contains", "ContainsKey", "ContainsValue", "Add", "TryAdd", "Insert",
+        "Clear", "Remove", "RemoveAt", "Clone", "ToArray", "MoveNext", "Reset", "AddDays", "AddHours", "AddMinutes",
+        "AddMonths", "AddSeconds", "AddYears", "ToLocalTime", "ToUniversalTime", "IsDaylightSavingTime", "ToBool",
+        "Equals", "GetHashCode", "IsMatch", "Replace", "Result", "GetBytes"
+    ];
+
+    internal static IEnumerable<string> MatchInstanceMethods(object target, string pattern)
+    {
+        var matched = false;
+        foreach (var name in target is string ? StringMethods : OtherMethods)
+            if (PowerShellWasmWildcardPattern.IsMatch(name, pattern, caseSensitive: false) &&
+                TryGetInstanceMember(target, name, out var member) && member is PowerShellWasmDotNetMethod)
+            {
+                matched = true;
+                yield return name;
+            }
+        if (target is not string) yield break;
+        if (PowerShellWasmWildcardPattern.IsMatch("GetType", pattern, caseSensitive: false))
+        {
+            if (PowerShellWasmWildcardPattern.IsMatch("GetTypeCode", pattern, caseSensitive: false))
+                yield return "GetTypeCode";
+            yield return "GetType";
+        }
+        if (matched)
+            foreach (var name in StringConflicts)
+                if (PowerShellWasmWildcardPattern.IsMatch(name, pattern, caseSensitive: false)) yield return name;
+    }
+
     internal static bool TryGetInstanceMember(object target, string memberName, out object? value)
     {
         value = null;
@@ -617,7 +667,7 @@ internal static class PowerShellWasmDotNetBridge
         }
 
         if (memberName.Equals("ToString", StringComparison.OrdinalIgnoreCase) &&
-            (target is PowerShellWasmDiagnosticRecord or Regex or RegexOptions or Capture or GroupCollection or CaptureCollection ||
+            (target is PowerShellWasmDiagnosticRecord or Regex or RegexOptions or ScopedItemOptions or Capture or GroupCollection or CaptureCollection ||
                 PowerShellWasmAstExecutor.IsComparisonNumber(target)))
         {
             value = new PowerShellWasmDotNetMethod(ObjectType, memberName, target, IsStatic: false);
@@ -655,9 +705,12 @@ internal static class PowerShellWasmDotNetBridge
             };
             return value is not null;
         }
-        if (target is Regex regex && memberName.Equals("Options", StringComparison.OrdinalIgnoreCase))
+        if (target is Regex regex)
         {
-            value = regex.Options;
+            if (memberName.Equals("Options", StringComparison.OrdinalIgnoreCase)) value = regex.Options;
+            else if (IsMember(memberName, "IsMatch", "Replace"))
+                value = new PowerShellWasmDotNetMethod(RegexType, memberName, regex, IsStatic: false);
+            else return false;
             return true;
         }
         if (target is DictionaryEntry entry)
@@ -668,7 +721,7 @@ internal static class PowerShellWasmDotNetBridge
             return true;
         }
 
-        if (target is IDictionary dictionary && (target is Hashtable or OrderedDictionary) &&
+        if (target is IDictionary dictionary && (target is Hashtable or OrderedDictionary or PowerShellWasmBoundParameters) &&
             TryGetDictionaryInstanceMember(dictionary, memberName, out value)) return true;
 
         // Use the collection's actual iterator, retaining shared position and concrete identity; do not enumerate a copy.
@@ -715,7 +768,7 @@ internal static class PowerShellWasmDotNetBridge
         }
 #endif
 
-        if (target is string && IsMember(memberName, "ToLower", "ToUpper", "ToLowerInvariant", "ToUpperInvariant", "ToString", "Trim", "Substring"))
+        if (target is string && IsMember(memberName, StringMethods))
         {
             value = new PowerShellWasmDotNetMethod(StringType, memberName, target, IsStatic: false);
             return true;
@@ -757,7 +810,7 @@ internal static class PowerShellWasmDotNetBridge
     }
 
     internal static bool TryInvoke(object? target, IReadOnlyList<object?> arguments, out object? value,
-        PowerShellWasmExecutionContext? scriptContext = null)
+        PowerShellWasmExecutionContext? scriptContext = null, bool viaForEach = false)
     {
         value = null;
         if (target is not PowerShellWasmDotNetMethod method)
@@ -765,7 +818,15 @@ internal static class PowerShellWasmDotNetBridge
             return false;
         }
 
-        try { value = Invoke(method, arguments, scriptContext); }
+        try { value = Invoke(method, arguments, scriptContext, viaForEach); }
+        catch (InvalidOperationException error) when (viaForEach && scriptContext is not null && error.InnerException is not null &&
+            PowerShellWasmExceptionTypes.DisplayType(error) == PowerShellWasmExceptionTypes.MethodInvocation)
+        {
+            // EnumerableOps calls PSMethodInfo.Invoke, whose adapter reports the method error ID.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L3095-L3111
+            throw scriptContext.CreateStatementError(PowerShellWasmExceptionTypes.MethodInvocation, error.Message,
+                "DotNetMethodException", error.InnerException, error.InnerException.GetType().FullName);
+        }
         catch (InvalidOperationException error) when (method.DeclaringType == EnumeratorType && scriptContext is not null &&
             PowerShellWasmExceptionTypes.DisplayType(error) == PowerShellWasmExceptionTypes.MethodInvocation && error.InnerException is not null)
         {
@@ -774,7 +835,7 @@ internal static class PowerShellWasmDotNetBridge
         }
         catch (Exception error) when (error is ArgumentException or ArithmeticException or FormatException or InvalidCastException)
         {
-            if (scriptContext is not null && !method.IsStatic) throw InstanceMethodError(scriptContext, method.Name, arguments.Count, error);
+            if (scriptContext is not null && !method.IsStatic) throw InstanceMethodError(scriptContext, method.Name, arguments.Count, error, viaForEach);
             // PowerShell's method wrapper participates in catch selection alongside the direct BCL inner exception.
             // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Operations/MiscOps.cs#L2151-L2200
             throw PowerShellWasmExceptionTypes.MethodFailure(error);
@@ -785,12 +846,15 @@ internal static class PowerShellWasmDotNetBridge
     // DotNetAdapter.MethodInvoke wraps the exception thrown by an actual member. The ErrorRecord uses the
     // inner CLR type's short name. Unsupported members and explicitly restricted overloads bypass this path.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/CoreAdapter.cs#L4225-L4281
-    private static InvalidOperationException InstanceMethodError(PowerShellWasmExecutionContext context, string name, int count, Exception inner) =>
+    internal static InvalidOperationException InstanceMethodError(PowerShellWasmExecutionContext context, string name, int count,
+        Exception inner, bool viaForEach = false, string? innerType = null) =>
         context.CreateStatementError(PowerShellWasmExceptionTypes.MethodInvocation,
             $"Exception calling \"{name}\" with \"{count}\" argument(s): \"{inner.Message}\"",
-            inner.GetType().Name, inner, inner.GetType().FullName);
+            viaForEach ? "DotNetMethodException" : GetSimpleTypeName(innerType ?? inner.GetType().Name),
+            inner, innerType ?? inner.GetType().FullName);
 
-    private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, PowerShellWasmExecutionContext? scriptContext)
+    private static object? Invoke(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments,
+        PowerShellWasmExecutionContext? scriptContext, bool viaForEach)
     {
         if (method.DeclaringType == SwitchParameterType)
         {
@@ -808,8 +872,25 @@ internal static class PowerShellWasmDotNetBridge
                 _ => throw new InvalidOperationException($"Unknown switch method '{method.Name}'.")
             };
         }
-        if (method.DeclaringType == RegexType && method.IsStatic) return ConstructRegex(arguments);
+        // Strict integer text for form fields. PowerShell's [int] conversion can round fractional input.
+        // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/Int32.cs#L145
+        if (method.IsStatic && method.DeclaringType == "System.Int32" && method.Name.Equals("Parse", StringComparison.OrdinalIgnoreCase))
+        {
+            if (arguments.Count != 1) throw NoMethodOverload(scriptContext, "Parse", arguments.Count);
+            var inputText = PowerShellWasmAstExecutor.ToExpandableString(arguments[0], scriptContext?.OutputFieldSeparator ?? " ");
+            try { return int.Parse(inputText, CultureInfo.CurrentCulture); }
+            catch (Exception error) when (scriptContext is not null && error is FormatException or OverflowException)
+            {
+                throw InstanceMethodError(scriptContext, "Parse", 1, Int32Diagnostic(error, inputText));
+            }
+        }
+        if (method.DeclaringType == RegexType && method.IsStatic && method.Name.Equals("new", StringComparison.OrdinalIgnoreCase))
+            return ConstructRegex(arguments);
+        if (method.DeclaringType == RegexType || (method.DeclaringType == StringType && method.IsStatic))
+            return InvokeTextMethod(method, arguments, scriptContext);
         if (method.DeclaringType == ArrayListType && method.IsStatic) return InvokeArrayListConstructor(arguments, scriptContext);
+        if (method.IsStatic && IsGenericListType(method.DeclaringType))
+            return InvokeGenericListConstructor(method.DeclaringType, arguments, scriptContext, "new");
         if (method.DeclaringType == MatchType && method.Target is Match match)
         {
             RequireArgumentCount(method, arguments, 1);
@@ -865,7 +946,7 @@ internal static class PowerShellWasmDotNetBridge
         }
 
         if (method.DeclaringType == DictionaryType && method.Target is IDictionary rawDictionary &&
-            method.Target is Hashtable or OrderedDictionary)
+            method.Target is Hashtable or OrderedDictionary or PowerShellWasmBoundParameters)
             return InvokeDictionary(method, arguments, rawDictionary);
 #if PSWASM_CRYPTO
         if (method.DeclaringType.Equals(ConvertType, StringComparison.OrdinalIgnoreCase))
@@ -926,7 +1007,31 @@ internal static class PowerShellWasmDotNetBridge
                 "toupperinvariant" => InvokeStringNoArgument(method, arguments, text.ToUpperInvariant),
                 "tostring" => InvokeStringNoArgument(method, arguments, () => text),
                 "trim" => InvokeStringNoArgument(method, arguments, text.Trim),
-                "substring" => InvokeSubstring(method, arguments, text, scriptContext),
+                "substring" => InvokeSubstring(method, arguments, text, scriptContext, viaForEach),
+                // Literal replacements for page labels and identifiers. Keep trimmed browser diagnostics stable.
+                // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/String.Manipulation.cs#L1271-L1345
+                "replace" when arguments is [string { Length: 0 }, _] =>
+                    throw new ArgumentException("The value cannot be an empty string. (Parameter 'oldValue')"),
+                "replace" when arguments is [string previous, string or char or null] =>
+                    text.Replace(previous, arguments[1]?.ToString(), StringComparison.Ordinal),
+                "replace" when arguments is [char or null, char or null or string { Length: 1 }] =>
+                    text.Replace((char?)arguments[0] ?? '\0', arguments[1]?.ToString()?[0] ?? '\0'),
+                "replace" when arguments is [char before, string after] => text.Replace(before.ToString(), after, StringComparison.Ordinal),
+                "replace" when arguments.Count != 2 && scriptContext is not null => throw scriptContext.CreateStatementError(
+                    "System.Management.Automation.MethodException",
+                    $"Cannot find an overload for \"Replace\" and the argument count: \"{arguments.Count}\".", "MethodCountCouldNotFindBest"),
+                // Allow literal delimiters and prefixes only. PowerShell binds null to whitespace for Split and NUL for StartsWith.
+                // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/String.Manipulation.cs#L1636-L1746
+                // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/String.Comparison.cs#L1079-L1154
+                "split" when arguments is [] or [null] => text.Split(),
+                "split" when arguments is [string separator] => text.Split(separator, StringSplitOptions.None),
+                "split" when arguments is [char delimiter] => text.Split(delimiter),
+                "startswith" when arguments is [string prefix] => text.StartsWith(prefix, StringComparison.CurrentCulture),
+                "startswith" when arguments is [char initial] => text.StartsWith(initial),
+                "startswith" when arguments is [null] => text.StartsWith('\0'),
+                "startswith" when arguments.Count == 0 && scriptContext is not null => throw scriptContext.CreateStatementError(
+                    "System.Management.Automation.MethodException", "Cannot find an overload for \"StartsWith\" and the argument count: \"0\".",
+                    "MethodCountCouldNotFindBest"),
                 _ => throw new InvalidOperationException($"Method '{method.Name}' is not available in this browser-safe runtime.")
             };
         }
@@ -975,7 +1080,7 @@ internal static class PowerShellWasmDotNetBridge
             method.DeclaringType.Equals(GenericListTypePrefix, StringComparison.OrdinalIgnoreCase)) &&
             method.Target is IList list)
         {
-            return InvokeList(method, arguments, list);
+            return InvokeList(method, arguments, list, scriptContext);
         }
 
         throw new InvalidOperationException($"Method '{method.Name}' is not available in this browser-safe runtime.");
@@ -989,6 +1094,8 @@ internal static class PowerShellWasmDotNetBridge
         string[] => "System.String[]",
         Regex => RegexType,
         RegexOptions => RegexOptionsType,
+        ScopedItemOptions => "System.Management.Automation.ScopedItemOptions",
+        PowerShellWasmExecutionContext.VariableRecord => "System.Management.Automation.PSVariable",
         Match => MatchType,
         Group => RegexNamespace + nameof(Group),
         Capture => RegexNamespace + nameof(Capture),
@@ -1013,6 +1120,7 @@ internal static class PowerShellWasmDotNetBridge
         TimeSpan[] => "System.TimeSpan[]",
         object[] array when array.GetType() == typeof(object[]) => "System.Object[]",
         OrderedDictionary => OrderedDictionaryType,
+        PowerShellWasmBoundParameters => PowerShellWasmBoundParameters.TypeName,
         PowerShellWasmDictionaryBase => "System.Management.Automation.PSObject",
         PowerShellWasmDiagnosticRecord diagnostic => diagnostic.TypeName,
         PowerShellWasmOrderedHashtable => PowerShellWasmOrderedHashtable.TypeName,
@@ -1082,40 +1190,51 @@ internal static class PowerShellWasmDotNetBridge
             _ => null
         };
         if (value is not null) return true;
-        var common = IsMember(name, "Contains", "Add", "Remove", "Clear", "GetEnumerator", "ToString");
+        var common = IsMember(name, "Add", "Remove", "Clear", "GetEnumerator", "ToString");
+        var lookup = dictionary is PowerShellWasmBoundParameters
+            ? IsMember(name, "ContainsKey", "ContainsValue", "TryAdd") : IsMember(name, "Contains");
         var ordered = dictionary is OrderedDictionary && IsMember(name, "Insert", "RemoveAt");
         var hashtable = dictionary is Hashtable && IsMember(name, "ContainsKey", "ContainsValue", "Clone");
-        if (!common && !ordered && !hashtable) return false;
+        if (!common && !lookup && !ordered && !hashtable) return false;
         value = new PowerShellWasmDotNetMethod(DictionaryType, name, dictionary, IsStatic: false);
         return true;
     }
 
     // Delegate the allowlisted dictionary operations to the same platform collections used by PowerShell literals.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Compiler.cs#L6520-L6536
-    // Mutating methods return no pipeline output; keys are never converted to strings by this bridge.
+    // Literal dictionaries preserve object keys and have void Remove. Bound parameters use string keys and return a Boolean.
     private static object? InvokeDictionary(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, IDictionary dictionary)
     {
         // Method binding converts no-output arguments to null; literal and index storage retain their value semantics.
         arguments = arguments.Select(PowerShellWasmOutput.AsNull).ToArray();
+        object Key() => dictionary is PowerShellWasmBoundParameters ? ToInvariantString(arguments[0])
+            : arguments[0] ?? throw new ArgumentNullException("key");
         switch (method.Name.ToLowerInvariant())
         {
             case "contains":
             case "containskey":
                 RequireArgumentCount(method, arguments, 1);
-                return dictionary.Contains(arguments[0] ?? throw new ArgumentNullException("key"));
+                return dictionary.Contains(Key());
+            case "containsvalue" when dictionary is PowerShellWasmBoundParameters parameters:
+                RequireArgumentCount(method, arguments, 1);
+                return parameters.ContainsValue(arguments[0]);
             case "containsvalue" when dictionary is Hashtable containsTable:
                 RequireArgumentCount(method, arguments, 1);
                 return containsTable.ContainsValue(arguments[0]);
             case "add":
                 RequireArgumentCount(method, arguments, 2);
-                dictionary.Add(arguments[0] ?? throw new ArgumentNullException("key"), arguments[1]);
+                dictionary.Add(Key(), arguments[1]);
                 return PowerShellWasmOutput.NoOutput;
+            case "tryadd" when dictionary is PowerShellWasmBoundParameters addParameters:
+                RequireArgumentCount(method, arguments, 2);
+                return addParameters.TryAdd(ToInvariantString(arguments[0]), arguments[1]);
             case "insert" when dictionary is OrderedDictionary insertOrdered:
                 RequireArgumentCount(method, arguments, 3);
                 insertOrdered.Insert(ToInt32(arguments[0]), arguments[1] ?? throw new ArgumentNullException("key"), arguments[2]);
                 return PowerShellWasmOutput.NoOutput;
             case "remove":
                 RequireArgumentCount(method, arguments, 1);
+                if (dictionary is PowerShellWasmBoundParameters bound) return bound.Remove(ToInvariantString(arguments[0]));
                 dictionary.Remove(arguments[0] ?? throw new ArgumentNullException("key"));
                 return PowerShellWasmOutput.NoOutput;
             case "removeat" when dictionary is OrderedDictionary removeOrdered:
@@ -1357,25 +1476,119 @@ internal static class PowerShellWasmDotNetBridge
         return new ArrayList(arguments.ToArray());
     }
 
-    private static object ConstructGenericList(string typeName, IReadOnlyList<object?> arguments)
+    // Page code can reserve row capacity or copy an existing typed collection. Only the listed element
+    // types are constructed. Unlike a cast, an IEnumerable<T> constructor cannot convert arbitrary elements.
+    // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/Collections/Generic/List.cs#L38-L90
+    private static object InvokeGenericListConstructor(string typeName, IReadOnlyList<object?> arguments,
+        PowerShellWasmExecutionContext? context, string name)
     {
-        var values = arguments.Count == 1 && arguments[0] is not null and IEnumerable and not string
-            ? EnumerateForCollection(arguments[0]).ToArray()
-            : arguments.ToArray();
-
-        return GetGenericListElementType(typeName) switch
+        if (arguments.Count > 1) throw NoMethodOverload(context, name, arguments.Count);
+        try
         {
-            "string" => values.Select(ToInvariantString).ToList(),
-            "object" => values.ToList(),
-            "int" => values.Select(ToInt32).ToList(),
-            "long" => values.Select(ToInt64).ToList(),
-            "double" => values.Select(ToDouble).ToList(),
-            "decimal" => values.Select(ToDecimal).ToList(),
-            "bool" => values.Select(ToBoolean).ToList(),
-            "byte" => values.Select(item => Convert.ToByte(item, CultureInfo.InvariantCulture)).ToList(),
-            "datetime" => values.Select(ToDateTime).ToList(),
+            return GetGenericListElementType(typeName) switch
+            {
+                "string" => Create<string>(), "object" => Create<object?>(), "int" => Create<int>(),
+                "long" => Create<long>(), "double" => Create<double>(), "decimal" => Create<decimal>(),
+                "bool" => Create<bool>(), "byte" => Create<byte>(), "datetime" => Create<DateTime>(),
+                _ => throw new InvalidOperationException($"Generic list type [{typeName}] is not available in this browser-safe runtime.")
+            };
+        }
+        catch (ArgumentException error) when (context is not null)
+        {
+            throw InstanceMethodError(context, ".ctor", 1, error);
+        }
+
+        List<T> Create<T>()
+        {
+            if (arguments.Count == 0) return [];
+            var input = arguments[0];
+            // A trimmed WebAssembly pack can return resource keys in place of these messages.
+            // Retain the CLR exception types and the diagnostics from the LTS constructor.
+            if (input is null)
+                throw new ArgumentNullException(null, "Value cannot be null. (Parameter 'collection')");
+            if (input is IEnumerable<T> items) return new List<T>(items);
+            if (input is bool or IEnumerable and not string)
+                throw NoMethodOverload(context, name, 1, ambiguous: input is bool);
+            var capacity = ReadInt32Argument(input, "capacity", ".ctor", context);
+            if (capacity < 0)
+                throw new ArgumentOutOfRangeException(null, "Non-negative number required. (Parameter 'capacity')");
+            return new List<T>(capacity);
+        }
+    }
+
+    private static InvalidOperationException NoMethodOverload(PowerShellWasmExecutionContext? context,
+        string name, int count, bool ambiguous = false)
+    {
+        var reason = ambiguous ? "Multiple ambiguous overloads found" : "Cannot find an overload";
+        var message = $"{reason} for \"{name}\" and the argument count: \"{count}\".";
+        return context?.CreateStatementError("System.Management.Automation.MethodException", message, "MethodCountCouldNotFindBest")
+            ?? new InvalidOperationException(message);
+    }
+
+    internal static bool TryCastList(string typeName, object? input, string separator, PowerShellWasmExecutionContext? context,
+        out object? result)
+    {
+        result = null;
+        if (!typeName.Contains('[') || !TryNormalizeGenericListType(typeName, out var listType)) return false;
+        result = CastGenericList(listType, PowerShellWasmOutput.AsNull(PowerShellWasmNoteProperties.Base(input)), separator, context);
+        return true;
+    }
+
+    // LanguagePrimitives.ConvertViaIEnumerableConstructor converts the outer array one slot at a time.
+    // An assignable scalar stays a single element. Only the browser's known List<T> types are constructed.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/LanguagePrimitives.cs#L3859-L3950
+    private static object? CastGenericList(string typeName, object? input, string separator, PowerShellWasmExecutionContext? context)
+    {
+        if (input is null || GenericListTypeMatches(typeName, input)) return input;
+        var element = GetGenericListElementType(typeName);
+        return element switch
+        {
+            "object" => Create<object?>(), "string" => Create<string>(), "int" => Create<int>(), "long" => Create<long>(),
+            "double" => Create<double>(), "decimal" => Create<decimal>(), "bool" => Create<bool>(),
+            "byte" => Create<byte>(), "datetime" => Create<DateTime>(),
             _ => throw new InvalidOperationException($"Generic list type [{typeName}] is not available in this browser-safe runtime.")
         };
+
+        List<T> Create<T>()
+        {
+            if (input is IEnumerable<T> compatible) return new List<T>(compatible);
+            if (input is IDictionary and not PowerShellWasmCustomObject)
+                throw Failure("ObjectCreationError", "Dictionary initialization of a generic list is not available in this browser-safe runtime.");
+            if (input is char capacity) return new List<T>(capacity);
+            if (input is bool or DateTime)
+                throw Failure("InvalidCastIConvertible", $"Cannot convert value \"{input}\" to type \"{typeof(List<T>)}\". " +
+                    $"Error: \"Invalid cast from '{GetKnownRuntimeTypeName(input)}' to '{typeof(List<T>).FullName}'.\"");
+            if (element == "object") return new List<T>(1) { (T)input };
+
+            // Preserve Capacity. LINQ Select().ToList() can grow by doubling on WebAssembly.
+            var array = input as Array;
+            var items = new List<T>(array?.Length ?? 1);
+            try
+            {
+                if (array is null) items.Add((T)ConvertItem(input)!);
+                else foreach (var item in array) items.Add((T)ConvertItem(item)!);
+                return items;
+            }
+            catch (Exception error) when (error is FormatException or OverflowException or InvalidOperationException or InvalidCastException)
+            {
+                if (array is null)
+                {
+                    var (id, message) = PowerShellWasmAstExecutor.PrimitiveCastDiagnostic(input, typeof(T).FullName!, error);
+                    throw Failure(id, message);
+                }
+                var source = GetKnownRuntimeTypeName(array);
+                throw Failure("ConvertToFinalInvalidCastException",
+                    $"Cannot convert the \"{source}\" value of type \"{source}\" to type \"{typeof(List<T>)}\".");
+            }
+        }
+
+        object? ConvertItem(object? item) => element == "string"
+            ? PowerShellWasmAstExecutor.ToExpandableString(item, separator)
+            : PowerShellWasmAstExecutor.CastValue(element, item);
+
+        Exception Failure(string id, string message) => context is null ? new InvalidCastException(message)
+            : context.CreateStatementError(PowerShellWasmExceptionTypes.Runtime, message, id, new InvalidCastException(message),
+                PowerShellWasmExceptionTypes.InvalidCast, category: "InvalidArgument");
     }
 
     private static object ConstructDateTime(IReadOnlyList<object?> arguments) =>
@@ -1612,11 +1825,48 @@ internal static class PowerShellWasmDotNetBridge
         return false;
     }
 
+    // Return the spelling of an already resolved property without exposing reflected members.
+    internal static string CanonicalPropertyName(string name) => name.ToLowerInvariant() switch
+    {
+        "dayofweek" => "DayOfWeek", "dayofyear" => "DayOfYear", "timeofday" => "TimeOfDay",
+        "datetime" => "DateTime", "localdatetime" => "LocalDateTime", "utcdatetime" => "UtcDateTime",
+        "totaldays" => "TotalDays", "totalhours" => "TotalHours", "totalminutes" => "TotalMinutes",
+        "totalseconds" => "TotalSeconds", "totalmilliseconds" => "TotalMilliseconds",
+        "baseutcoffset" => "BaseUtcOffset", "daylightname" => "DaylightName", "displayname" => "DisplayName",
+        "standardname" => "StandardName", "supportsdaylightsavingtime" => "SupportsDaylightSavingTime",
+        "longlength" => "LongLength", "isfixedsize" => "IsFixedSize", "isreadonly" => "IsReadOnly",
+        "issynchronized" => "IsSynchronized", "ispresent" => "IsPresent", "fullname" => "FullName",
+        var single => char.ToUpperInvariant(single[0]) + single[1..]
+    };
+
+    // Only the concrete list types supported by the constructors have a writable Capacity.
+    internal static int? ListCapacity(IList list, int? capacity = null)
+    {
+        if (list is ArrayList array)
+        {
+            if (capacity.HasValue) array.Capacity = capacity.Value;
+            return array.Capacity;
+        }
+        return list switch
+        {
+            List<string> a => ReadOrSet(a), List<object?> a => ReadOrSet(a),
+            List<int> a => ReadOrSet(a), List<long> a => ReadOrSet(a), List<double> a => ReadOrSet(a),
+            List<decimal> a => ReadOrSet(a), List<bool> a => ReadOrSet(a), List<byte> a => ReadOrSet(a),
+            List<DateTime> a => ReadOrSet(a), _ => null
+        };
+
+        int ReadOrSet<T>(List<T> items)
+        {
+            if (capacity.HasValue) items.Capacity = capacity.Value;
+            return items.Capacity;
+        }
+    }
+
     private static bool TryGetListInstanceMember(IList list, string memberName, out object? member)
     {
         member = memberName.ToLowerInvariant() switch
         {
-            "capacity" when list is ArrayList arrayList => arrayList.Capacity,
+            "capacity" => ListCapacity(list),
             "isfixedsize" => list.IsFixedSize,
             "isreadonly" => list.IsReadOnly,
             _ => null
@@ -1799,27 +2049,36 @@ internal static class PowerShellWasmDotNetBridge
     // Behavioral guidance: PowerShell maps a void method result to AutomationNull, separately from a returned null.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/runtime/Binding/Binders.cs#L6939-L6946
     // Browser-safe adaptation: preserve the declared returns of allowlisted collection methods without reflection.
-    private static object? InvokeList(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, IList list)
+    private static object? InvokeList(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, IList list,
+        PowerShellWasmExecutionContext? context)
     {
+        object? Item(object? value)
+        {
+            if (list is not List<string>) return ConvertListItemForExistingList(list, value);
+        if (value is PowerShellWasmCustomObject) throw NoMethodOverload(context, method.Name, arguments.Count);
+            return PowerShellWasmAstExecutor.ToExpandableString(PowerShellWasmOutput.AsNull(value), context?.OutputFieldSeparator ?? " ");
+        }
+
         switch (method.Name.ToLowerInvariant())
         {
             case "add":
                 RequireArgumentCount(method, arguments, 1);
-                return AddToList(list, arguments[0]);
+                var position = list.Add(Item(arguments[0]));
+                return list is ArrayList ? position : PowerShellWasmOutput.NoOutput;
             case "clear":
                 RequireArgumentCount(method, arguments, 0);
                 list.Clear();
                 return PowerShellWasmOutput.NoOutput;
             case "contains":
                 RequireArgumentCount(method, arguments, 1);
-                return list.Contains(ConvertListItemForExistingList(list, arguments[0]));
+                return list.Contains(Item(arguments[0]));
             case "insert":
                 RequireArgumentCount(method, arguments, 2);
-                list.Insert(ToInt32(arguments[0]), ConvertListItemForExistingList(list, arguments[1]));
+                list.Insert(ToInt32(arguments[0]), Item(arguments[1]));
                 return PowerShellWasmOutput.NoOutput;
             case "remove":
                 RequireArgumentCount(method, arguments, 1);
-                var item = ConvertListItemForExistingList(list, arguments[0]);
+                var item = Item(arguments[0]);
                 var previousCount = list.Count;
                 list.Remove(item);
                 return list is ArrayList ? PowerShellWasmOutput.NoOutput : list.Count < previousCount;
@@ -1829,27 +2088,21 @@ internal static class PowerShellWasmDotNetBridge
                 return PowerShellWasmOutput.NoOutput;
             case "toarray":
                 RequireArgumentCount(method, arguments, 0);
-                return list.Cast<object?>().ToArray();
+                return list switch
+                {
+                    List<string> a => a.ToArray(), List<int> a => a.ToArray(), List<long> a => a.ToArray(),
+                    List<double> a => a.ToArray(), List<decimal> a => a.ToArray(), List<bool> a => a.ToArray(),
+                    List<byte> a => a.ToArray(), List<DateTime> a => a.ToArray(), _ => list.Cast<object?>().ToArray()
+                };
             default:
                 throw new InvalidOperationException($"Method '{method.Name}' is not available in this browser-safe runtime.");
         }
     }
 
-    private static object? AddToList(IList list, object? value)
-    {
-        if (list is ArrayList arrayList)
-        {
-            return arrayList.Add(value);
-        }
-
-        list.Add(ConvertListItemForExistingList(list, value));
-        return PowerShellWasmOutput.NoOutput;
-    }
-
     private static object? ConvertListItemForExistingList(IList list, object? value) =>
         list switch
         {
-            List<string> or Collection<string> => ToInvariantString(value),
+            Collection<string> => ToInvariantString(value),
             List<int> or Collection<int> => PowerShellWasmAstExecutor.ConvertOptimizedValue("int", value, " "),
             List<long> or Collection<long> => PowerShellWasmAstExecutor.ConvertOptimizedValue("long", value, " "),
             List<double> or Collection<double> => PowerShellWasmAstExecutor.ConvertOptimizedValue("double", value, " "),
@@ -2062,6 +2315,97 @@ internal static class PowerShellWasmDotNetBridge
     private static bool IsMember(string memberName, params string[] supportedMembers) =>
         supportedMembers.Any(supported => supported.Equals(memberName, StringComparison.OrdinalIgnoreCase));
 
+    // PowerShell binds string.Join's params overload for ordinary object arrays. Only a string[]
+    // selects the label slice overload here. Keep this dispatch explicit, without CLR member discovery.
+    // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Private.CoreLib/src/System/String.Manipulation.cs#L655-L834
+    private static string JoinLabels(IReadOnlyList<object?> args, PowerShellWasmExecutionContext? context)
+    {
+        if (args.Count == 0) throw NoMethodOverload(context, "Join", 0);
+        // For a null separator PowerShell chooses the char overload, whose default is NUL.
+        var separator = args[0] is null ? "\0" : ToInvariantString(args[0]);
+        if (args.Count == 4 && args[1] is string[] or null)
+        {
+            if (args[2] is string && args[3] is string) throw NoMethodOverload(context, "Join", 4, ambiguous: true);
+            var labels = args[1] as string[] ?? throw new ArgumentNullException("value");
+            return string.Join(separator, labels, ReadInt32Argument(args[2], "startIndex", "Join", context),
+                ReadInt32Argument(args[3], "count", "Join", context));
+        }
+        if (args.Count == 2)
+        {
+            if (args[1] is null) throw new ArgumentNullException("values");
+            if (args[1] is string[] texts) return string.Join(separator, texts);
+            if (args[1] is object?[] objects) return string.Join(separator, objects);
+            if (args[1] is IList list and not ArrayList) return string.Join(separator, list.Cast<object?>());
+        }
+        return string.Join(separator, args.Skip(1));
+    }
+
+    // Static and pre-constructed regexes use the same string operations. No MatchEvaluator or CLR delegates.
+    // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Text.RegularExpressions/src/System/Text/RegularExpressions/Regex.Match.cs#L13-L92
+    // https://github.com/dotnet/runtime/blob/60629d14374c56f1cb51819049ad1fa529307f8d/src/libraries/System.Text.RegularExpressions/src/System/Text/RegularExpressions/Regex.Replace.cs#L19-L87
+    private static object InvokeTextMethod(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> args,
+        PowerShellWasmExecutionContext? context)
+    {
+        var name = method.Name.ToLowerInvariant() switch
+        {
+            "join" => "Join", "ismatch" => "IsMatch", "replace" => "Replace",
+            _ => throw NoMethodOverload(context, method.Name, args.Count)
+        };
+        string Text(int i) => PowerShellWasmAstExecutor.ToExpandableString(args[i], context?.OutputFieldSeparator ?? " ");
+        try
+        {
+            if (name == "Join") return JoinLabels(args, context);
+            var replace = name == "Replace";
+            int required = (method.IsStatic ? 2 : 1) + (replace ? 1 : 0);
+            if (args.Count < required || args.Count > required + (method.IsStatic || replace ? 2 : 1))
+                throw NoMethodOverload(context, name, args.Count);
+            var input = Text(0);
+            var regex = method.Target as Regex;
+            if (method.IsStatic)
+            {
+                var options = args.Count > required ? ReadRegexOptions(args[required], name, context) : RegexOptions.None;
+                regex = args.Count > required + 1
+                    ? new Regex(Text(1), options, ToTimeSpan(args[required + 1]))
+                    : new Regex(Text(1), options);
+            }
+            if (regex is null) throw NoMethodOverload(context, name, args.Count);
+            if (!replace)
+                return !method.IsStatic && args.Count == 2
+                    ? regex.IsMatch(input, ReadInt32Argument(args[1], "startat", name, context))
+                    : regex.IsMatch(input);
+            if (args[required - 1] is PowerShellWasmScriptBlock) throw NoMethodOverload(context, name, args.Count);
+            if (args[required - 1] is null) throw new ArgumentNullException("evaluator");
+            var replacement = Text(required - 1);
+            if (method.IsStatic || args.Count == 2) return regex.Replace(input, replacement);
+            var count = ReadInt32Argument(args[2], "count", name, context);
+            return args.Count == 3 ? regex.Replace(input, replacement, count)
+                : regex.Replace(input, replacement, count, ReadInt32Argument(args[3], "startat", name, context));
+        }
+        catch (Exception error) when (context is not null && error is ArgumentException or RegexMatchTimeoutException)
+        {
+            throw InstanceMethodError(context, name, args.Count, error);
+        }
+    }
+
+    private static RegexOptions ReadRegexOptions(object? input, string name, PowerShellWasmExecutionContext? context)
+    {
+        try
+        {
+            var options = ConvertRegexOptions(input);
+            const RegexOptions allowed = RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.ExplicitCapture |
+                RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.IgnorePatternWhitespace | RegexOptions.RightToLeft |
+                RegexOptions.ECMAScript | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
+            if ((options & ~allowed) == 0) return options;
+            throw new ArgumentException("Invalid regular expression options.");
+        }
+        catch (Exception error) when (context is not null && error is ArgumentException or FormatException or OverflowException or InvalidCastException)
+        {
+            throw context.CreateStatementError("System.Management.Automation.MethodException",
+                $"Cannot convert argument \"options\", with value: \"{input}\", for \"{name}\" to type \"{RegexOptionsType}\": \"{error.Message}\"",
+                "MethodArgumentConversionInvalidCastArgument", error, PowerShellWasmExceptionTypes.InvalidCast);
+        }
+    }
+
     private static string InvokeStringNoArgument(
         PowerShellWasmDotNetMethod method,
         IReadOnlyList<object?> arguments,
@@ -2072,7 +2416,7 @@ internal static class PowerShellWasmDotNetBridge
     }
 
     private static string InvokeSubstring(PowerShellWasmDotNetMethod method, IReadOnlyList<object?> arguments, string text,
-        PowerShellWasmExecutionContext? context)
+        PowerShellWasmExecutionContext? context, bool viaForEach)
     {
         if (arguments.Count is not (1 or 2) || arguments.Any(argument => argument is IList))
         {
@@ -2080,8 +2424,8 @@ internal static class PowerShellWasmDotNetBridge
             throw context.CreateStatementError("System.Management.Automation.MethodException",
                 $"Cannot find an overload for \"Substring\" and the argument count: \"{arguments.Count}\".", "MethodCountCouldNotFindBest");
         }
-        var start = ReadInt32Argument(arguments[0], "startIndex", "Substring", context);
-        var length = arguments.Count == 2 ? ReadInt32Argument(arguments[1], "length", "Substring", context) : 0;
+        var start = ReadInt32Argument(arguments[0], viaForEach ? "0" : "startIndex", "Substring", context);
+        var length = arguments.Count == 2 ? ReadInt32Argument(arguments[1], viaForEach ? "1" : "length", "Substring", context) : 0;
         try { return arguments.Count == 1 ? text.Substring(start) : text.Substring(start, length); }
         catch (ArgumentOutOfRangeException range) when (context is not null)
         {
@@ -2095,22 +2439,26 @@ internal static class PowerShellWasmDotNetBridge
         }
     }
 
+    // Browser builds trim the CLR message resources. Keep both the catch type and its text.
+    private static Exception Int32Diagnostic(Exception cause, string input) => cause switch
+    {
+        FormatException => new FormatException($"The input string '{input}' was not in a correct format."),
+        OverflowException => new OverflowException("Value was either too large or too small for an Int32."),
+        _ => cause
+    };
+
     private static int ReadInt32Argument(object? argument, string parameter, string method, PowerShellWasmExecutionContext? context)
     {
         try { return (int)PowerShellWasmAstExecutor.ConvertConstrainedValue("int", argument, " ")!; }
         catch (Exception error) when (context is not null && error is InvalidOperationException or ArgumentException or FormatException or OverflowException or InvalidCastException)
         {
             var input = ToInvariantString(argument);
-            var reason = error.GetBaseException() switch
-            {
-                FormatException => $"The input string '{input}' was not in a correct format.",
-                OverflowException => "Value was either too large or too small for an Int32.",
-                var cause => cause.Message
-            };
-            var conversion = $"Cannot convert value \"{input}\" to type \"System.Int32\". Error: \"{reason}\"";
+            var cause = Int32Diagnostic(error.GetBaseException(), input);
+            var conversion = $"Cannot convert value \"{input}\" to type \"System.Int32\". Error: \"{cause.Message}\"";
             throw context.CreateStatementError("System.Management.Automation.MethodException",
                 $"Cannot convert argument \"{parameter}\", with value: \"{input}\", for \"{method}\" to type \"System.Int32\": \"{conversion}\"",
-                "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(conversion), PowerShellWasmExceptionTypes.InvalidCast);
+                "MethodArgumentConversionInvalidCastArgument", new InvalidCastException(conversion, cause),
+                PowerShellWasmExceptionTypes.InvalidCast);
         }
     }
 
@@ -2234,6 +2582,14 @@ internal sealed record PowerShellWasmDotNetType(string FullName)
 internal sealed record PowerShellWasmDictionaryBase(IDictionary Dictionary)
 {
     public override string ToString() => "psbase";
+}
+
+// Adapt PSBoundParametersDictionary for forwarding. Only this dictionary gets mutable string-key methods, never object fields.
+// https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/ParameterBinderBase.cs#L1972-L1994
+internal sealed class PowerShellWasmBoundParameters() : Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+{
+    internal const string TypeName = "System.Management.Automation.PSBoundParametersDictionary";
+    public override string ToString() => TypeName;
 }
 
 internal sealed record PowerShellWasmDotNetMethod(

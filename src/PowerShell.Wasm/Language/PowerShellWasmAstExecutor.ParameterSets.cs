@@ -4,7 +4,7 @@ namespace PSWasm.Language;
 
 internal sealed partial class PowerShellWasmAstExecutor
 {
-    private const string AmbiguousSetMessage = "Parameter set cannot be resolved using the specified named parameters. " +
+    internal const string AmbiguousSetMessage = "Parameter set cannot be resolved using the specified named parameters. " +
         "One or more parameters issued cannot be used together or an insufficient number of parameters were provided.";
 
     // CmdletParameterBinderController.ValidateParameterSets and BindPipelineParameters restore the command-line

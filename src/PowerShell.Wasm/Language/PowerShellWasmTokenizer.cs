@@ -124,7 +124,9 @@ public static class PowerShellWasmTokenizer
                     }
                     else
                     {
-                        ReadIdentifier();
+                        // An invocation marker can immediately precede the target, as in &Write-Output.
+                        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L4974-L4984
+                        Add(PowerShellWasmTokenKind.Identifier, "&", 1);
                     }
 
                     break;

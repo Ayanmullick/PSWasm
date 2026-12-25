@@ -1134,7 +1134,7 @@ $ArrayList[1]
 $ArrayList -is [System.Collections.ArrayList]
 $Date = New-Object DateTime -ArgumentList @(2026,6,25)
 $Date.ToString('yyyy-MM-dd')
-$NewList = New-Object 'System.Collections.Generic.List[int]' -ArgumentList @(1,2)
+$NewList = New-Object 'System.Collections.Generic.List[int]' -ArgumentList (,[int[]](1,2))
 [void]$NewList.Add('3')
 $NewList[2]
 """);
@@ -1463,7 +1463,7 @@ $BrowserName
 Set-Variable Count 3
 Get-Variable Count | Select-Object -ExpandProperty Value
 Clear-Variable BrowserName
-Get-Variable BrowserName | Format-List Name Value
+Get-Variable BrowserName | Format-List Name,Value
 Remove-Variable Count
 Get-Variable Count -ErrorAction SilentlyContinue
 """);
@@ -1604,9 +1604,9 @@ static async ValueTask VerifyObjectPipelineCommandsAsync()
 @(@{Name='one'; Value=1}, @{Name='two'; Value=2}, @{Name='three'; Value=3}) |
     Select-Object -First 2 Name
 $rows = @(
-    [ordered]@{Name='one'; Value=1; Enabled=$false; Tags=@('core')}
-    [ordered]@{Name='two'; Value=2; Enabled=$true; Tags=@('web','api')}
-    [ordered]@{Name='three'; Value=3; Enabled=$true; Tags=@('web')}
+    [pscustomobject]@{Name='one'; Value=1; Enabled=$false; Tags=@('core')}
+    [pscustomobject]@{Name='two'; Value=2; Enabled=$true; Tags=@('web','api')}
+    [pscustomobject]@{Name='three'; Value=3; Enabled=$true; Tags=@('web')}
 )
 $rows | Where-Object Value -ge 2 | Select-Object -ExpandProperty Name
 $rows | Where-Object -Property Name -EQ 'two' | Select-Object -ExpandProperty Name
@@ -1624,9 +1624,10 @@ $rows.Name.ToUpperInvariant()
 @('missing').Where({ $_.Length -gt 10 }).Count
 "foreach-many=$(@(1,2).ForEach({ $_; $_ * 10 }) -join ',')"
 "scalar-foreach=$('abc'.ForEach({ $_.Length }) -join ',')"
-$missingMembers = @($rows[0],$null,$rows[1]).Missing
+$maps = @([ordered]@{Name='one'},$null,[ordered]@{Name='two'})
+$missingMembers = $maps.Missing
 $missingMembers.Count
-@(@($rows[0],$null,$rows[1]).Missing).Count
+@($maps.Missing).Count
 $null -eq $missingMembers
 'abcdef' | ForEach-Object Substring 1 3
 $rows | Select-Object @{Name='Label';Expression={$_.Name.ToUpperInvariant()}},@{N='Next';E={$_.Value + 1}} | ConvertTo-Json -Compress
@@ -1636,7 +1637,8 @@ $rows | Select-Object * | Select-Object -First 1 | ConvertTo-Json -Compress
 1..3 | ForEach-Object -Begin { 'begin' } -Process { $_ * 2 } -End { 'end' }
 $sum = 0
 1..3 | ForEach-Object -Begin { $sum = 10 } -Process { $sum += $_ } -End { $sum }
-1..2 | ForEach-Object -Begin { 'only-begin' } -End { 'only-end' }
+1..2 | ForEach-Object -Begin { 'only-begin' } -Process $null -End { 'only-end' }
+try { 1..2 | ForEach-Object -Begin { 'unexpected' } -End { 'unexpected' } } catch { $_.FullyQualifiedErrorId }
 1..2 | ForEach-Object { 'pos-begin' } { 'pos-process=' + $_ }
 1..2 | ForEach-Object { 'pos3-begin' } { 'pos3-process=' + $_ } { 'pos3-end' }
 1..2 | ForEach-Object { 'multi-begin' } { 'multi-a=' + $_ } { 'multi-b=' + $_ } { 'multi-end' }
@@ -1697,6 +1699,7 @@ $sum = 0
         "16",
         "only-begin",
         "only-end",
+        "MissingMandatoryParameter,Microsoft.PowerShell.Commands.ForEachObjectCommand",
         "pos-begin",
         "pos-process=1",
         "pos-process=2",
@@ -1778,11 +1781,11 @@ $Rows | ConvertTo-Html -Title 'Report' -PreContent '<h1>Rows</h1>' -PostContent 
 static async ValueTask VerifyFormatCommandsAsync()
 {
     var result = await ExecuteAsync("""
-@(@{Name='one'; Value=1}, @{Name='two'; Value=20}) | Format-Table Name Value
+@(@{Name='one'; Value=1}, @{Name='two'; Value=20}) | Format-Table Name,Value
 [ordered]@{Name='list'; Value=3} | Format-List
 'Name,Value
-csv,4' | ConvertFrom-Csv | Format-List Name Value
-@(@{Name='hide'; Value=5}) | Format-Table Name Value -HideTableHeaders
+csv,4' | ConvertFrom-Csv | Format-List Name,Value
+@(@{Name='hide'; Value=5}) | Format-Table Name,Value -HideTableHeaders
 """);
 
     ExpectLines(result, [
@@ -1816,7 +1819,7 @@ static async ValueTask VerifySortAndMeasureCommandsAsync()
         "three",
         "a",
         "b",
-        "{\"Count\":3,\"Property\":\"Value\",\"Sum\":6.0,\"Average\":2.0,\"Minimum\":1.0,\"Maximum\":3.0}"
+        "{\"Count\":3,\"Average\":2.0,\"Sum\":6.0,\"Maximum\":3.0,\"Minimum\":1.0,\"StandardDeviation\":null,\"Property\":\"Value\"}"
     ]);
 }
 
@@ -1826,12 +1829,12 @@ static async ValueTask VerifyGroupAndOutputCommandsAsync()
 @('b','a','b') |
     Group-Object |
     Sort-Object Name |
-    Select-Object Count Name |
+    Select-Object Count,Name |
     ConvertTo-Json -Compress
 @(@{Kind='fruit'; Name='apple'}, @{Kind='veg'; Name='kale'}, @{Kind='fruit'; Name='pear'}) |
     Group-Object Kind |
     Sort-Object Name |
-    Select-Object Count Name |
+    Select-Object Count,Name |
     ConvertTo-Json -Compress
 [ordered]@{Name='one'; Value=1} | Out-String
 @('x','y') | Out-String
@@ -2626,7 +2629,9 @@ try {
         "sorted=2 item=3",
         "buffer accepted",
         "whatif accepted",
+        "-WhatIf",
         "confirm accepted",
+        "-Confirm",
         "stop error"
     ]);
 }

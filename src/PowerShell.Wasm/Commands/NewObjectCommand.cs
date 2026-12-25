@@ -14,7 +14,7 @@ internal sealed class NewObjectCommand : IPowerShellWasmPipelineCommand
         cancellationToken.ThrowIfCancellationRequested();
         var typeName = GetTypeName(context);
         var arguments = GetConstructorArguments(context).ToArray();
-        if (!PowerShellWasmDotNetBridge.TryConstruct(typeName, arguments, out var value))
+        if (!PowerShellWasmDotNetBridge.TryConstruct(typeName, arguments, context.ExecutionContext, out var value))
         {
             throw new InvalidOperationException($"Type [{typeName}] is not available in this browser-safe runtime.");
         }

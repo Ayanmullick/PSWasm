@@ -5,7 +5,48 @@ namespace PSWasm.Commands;
 
 internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
 {
+    internal const string CommandType = "Microsoft.PowerShell.Commands.SelectObjectCommand";
+    // Select-Object applies the same nonnegative range to counts and each index.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L126-L220
+    private static readonly ParameterRangeValidation LimitRange = new(0, int.MaxValue);
+
     public IReadOnlyCollection<string> SwitchParameters => ["Wait", "Unique", "CaseInsensitive"];
+
+    internal static string ResolveParameter(PowerShellWasmExecutionContext context, string name)
+    {
+        if (name.Length == 0) return name;
+        if ("First".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "First";
+        if ("Last".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "Last";
+        if (name.Length >= 3 && "Index".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "Index";
+        if (name.Length > 4 && "SkipIndex".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "SkipIndex";
+        if (name.Length > 4 && "SkipLast".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return "SkipLast";
+        if (!"Skip".StartsWith(name, StringComparison.OrdinalIgnoreCase)) return name;
+        if (name.Length == 4) return "Skip";
+        throw context.CreateCmdletException("Select-Object", CommandType, "ParameterBindingException", "AmbiguousParameter",
+            "InvalidArgument", $"Parameter cannot be processed because the parameter name '{name}' is ambiguous. " +
+            "Possible matches include: -Skip -SkipLast -SkipIndex.");
+    }
+
+    internal static bool IsLimit(string name) => name is "First" or "Last" or "Skip" or "SkipLast" or "Index" or "SkipIndex";
+
+    internal static Exception MissingLimit(PowerShellWasmExecutionContext context, string name) =>
+        context.CreateCmdletException("Select-Object", CommandType, "ParameterBindingException", "MissingArgument", "InvalidArgument",
+            $"Missing an argument for parameter '{name}'. Specify a parameter of type 'System.Int32{(name is "Index" or "SkipIndex" ? "[]" : "")}' and try again.");
+
+    private static int[] BindIndices(PowerShellWasmCommandContext context, string name, object? value)
+    {
+        // Complete the Int32[] conversion before validating the range. A null element becomes zero,
+        // whereas a null array fails validation. Native Index and SkipIndex sort a typed array in place.
+        int ConvertIndex(object? index) => PowerShellWasmCommandUtilities.BindInt32(
+            context, name, index, "Select-Object", CommandType, null);
+        var indices = value is null ? null : value as int[] ?? PowerShellWasmOutput.Enumerate(value).Select(ConvertIndex).ToArray();
+        if (LimitRange.Validate(indices) is { } failure)
+            throw context.ExecutionContext.CreateCmdletException("Select-Object", CommandType, "ParameterBindingValidationException",
+                "ParameterArgumentValidationError", "InvalidData", $"Cannot validate argument on parameter '{name}'. {failure}",
+                new InvalidOperationException(failure), "System.Management.Automation.ValidationMetadataException");
+        Array.Sort(indices!);
+        return indices!;
+    }
 
     public IPowerShellWasmPipelineProcessor CreateProcessor(PowerShellWasmCommandContext context, bool hasPipelineInput) =>
         new Processor(context, hasPipelineInput);
@@ -31,12 +72,15 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
         private readonly PowerShellWasmCommandContext _context;
         private readonly string? _expandProperty;
         private readonly IReadOnlyList<SelectProperty> _properties;
-        private readonly int _skip, _first, _last;
+        private readonly string[]? _exclusions;
+        private readonly int[]? _indices;
+        private readonly bool _skipIndices;
+        private readonly int _skip, _first, _last, _skipLast;
         private readonly bool _selectionSpecified, _wait, _hasPipelineInput;
         private readonly List<(PowerShellWasmPipelineInputItem Item, int NoteCount)>? _unique;
         private readonly CompareOptions _comparison;
         private readonly Queue<PowerShellWasmPipelineInputItem> _tail = new();
-        private int _skipRemaining, _emitted;
+        private int _skipRemaining, _emitted, _nextIndex;
 
         public bool IsInputComplete { get; private set; }
 
@@ -44,17 +88,76 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
         {
             _context = context;
             _hasPipelineInput = hasPipelineInput;
+            // Bind in argument order, before consuming input. A zero limit is distinct from an omitted limit.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/ParameterBinderController.cs#L582-L644
+            int? first = null, last = null, skip = null, skipLast = null;
+            foreach (var (supplied, value) in context.NamedArguments ?? context.Parameters)
+            {
+                var name = ResolveParameter(context.ExecutionContext, supplied);
+                switch (name)
+                {
+                    case "First": first = Bind(first); break;
+                    case "Last": last = Bind(last); break;
+                    case "Skip": skip = Bind(skip); break;
+                    case "SkipLast": skipLast = Bind(skipLast); break;
+                    case "Index":
+                    case "SkipIndex":
+                        if (_indices is not null)
+                        {
+                            if (_skipIndices != (name == "SkipIndex")) throw IncompatibleParameters();
+                            throw PowerShellWasmCommandUtilities.DuplicateParameter(context.ExecutionContext, supplied, "Select-Object", CommandType);
+                        }
+                        _indices = BindIndices(context, name, value);
+                        _skipIndices = name == "SkipIndex";
+                        break;
+                }
+
+                int Bind(int? previous) => previous.HasValue
+                    ? throw PowerShellWasmCommandUtilities.DuplicateParameter(context.ExecutionContext, supplied, "Select-Object", CommandType)
+                    : PowerShellWasmCommandUtilities.BindInt32(context, name, value, "Select-Object", CommandType, LimitRange);
+            }
+            _first = first ?? 0;
+            _last = last ?? 0;
+            _skip = skip ?? 0;
+            _skipLast = skipLast ?? 0;
+            _selectionSpecified = first.HasValue || last.HasValue;
+            _wait = BindSwitch("Wait");
+            if (BindSwitch("Unique")) _unique = [];
+            _comparison = BindSwitch("CaseInsensitive") ? CompareOptions.IgnoreCase : CompareOptions.None;
+            var parameters = context.Parameters;
+            if ((skipLast.HasValue && (_selectionSpecified || parameters.ContainsKey("Wait"))) ||
+                (_indices is not null && (_selectionSpecified || skip.HasValue || skipLast.HasValue ||
+                    parameters.ContainsKey("Property") || parameters.ContainsKey("ExcludeProperty") ||
+                    parameters.ContainsKey("ExpandProperty") || (_skipIndices && parameters.ContainsKey("Wait")))))
+                throw IncompatibleParameters();
+            var positional = _indices is not null || parameters.ContainsKey("Property") ? 0 : 1;
+            if (context.Arguments.Count > positional)
+            {
+                var extra = PowerShellWasmOutput.AsNull(context.Arguments[positional]) ?? "$null";
+                throw context.ExecutionContext.CreateCmdletException("Select-Object", CommandType, "ParameterBindingException",
+                    "PositionalParameterNotFound", "InvalidArgument", $"A positional parameter cannot be found that accepts argument '{extra}'.");
+            }
+            if (parameters.GetValueOrDefault("ExpandProperty") is System.Collections.IList names)
+            {
+                const string reason = "Specified method is not supported.";
+                throw context.ExecutionContext.CreateCmdletException("Select-Object", CommandType, "ParameterBindingException",
+                    "CannotConvertArgument", "InvalidArgument",
+                    $"Cannot convert '{names.GetType()}' to the type 'System.String' required by parameter 'ExpandProperty'. {reason}",
+                    new NotSupportedException(reason), "System.NotSupportedException");
+            }
             _expandProperty = context.GetString("ExpandProperty");
-            _properties = GetProperties(context);
-            _skip = Math.Max(0, context.GetInt32("Skip", 0));
-            _first = context.Parameters.ContainsKey("First") ? Math.Max(0, context.GetInt32("First", int.MaxValue)) : 0;
-            _last = context.Parameters.ContainsKey("Last") ? Math.Max(0, context.GetInt32("Last", int.MaxValue)) : 0;
-            _selectionSpecified = context.Parameters.ContainsKey("First") || context.Parameters.ContainsKey("Last");
-            _wait = PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("Wait"));
-            if (PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("Unique"))) _unique = [];
-            _comparison = PowerShellWasmCommandUtilities.ToBoolean(context.Parameters.GetValueOrDefault("CaseInsensitive"))
-                ? CompareOptions.IgnoreCase : CompareOptions.None;
+            if (parameters.GetValueOrDefault("ExcludeProperty") is { } exclusions)
+                _exclusions = PowerShellWasmOutput.Enumerate(exclusions).Select(pattern => pattern is not null
+                    ? PowerShellWasmCommandUtilities.ToInvariantString(pattern)
+                    : throw context.ExecutionContext.CreateCmdletException("Select-Object", CommandType, "PSArgumentNullException",
+                        "ArgumentNull", "InvalidArgument", "Cannot process argument because the value of argument \"pattern\" is null. " +
+                        "Change the value of argument \"pattern\" to a non-null value.")).ToArray();
+            _properties = GetProperties(context, _exclusions is not null);
             _skipRemaining = _last == 0 || _first > 0 ? _skip : 0;
+
+            bool BindSwitch(string name) => PowerShellWasmCommandUtilities.BindSwitch(context, name, "Select-Object", CommandType);
+            Exception IncompatibleParameters() => context.ExecutionContext.CreateCmdletException("Select-Object", CommandType,
+                "ParameterBindingException", "AmbiguousParameterSet", "InvalidArgument", PowerShellWasmAstExecutor.AmbiguousSetMessage);
         }
 
         public ValueTask BeginAsync(CancellationToken cancellationToken) =>
@@ -80,7 +183,22 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
             }
 
             var item = new PowerShellWasmPipelineInputItem(value, PowerShellWasmPipelineValue.GetVariables(record));
-            if (!_selectionSpecified || _emitted < _first)
+            // ProcessIndexed advances through duplicate indices once per non-null record. Only inclusion can stop input early.
+            // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L724-L822
+            if (_indices is not null)
+            {
+                var position = _emitted++;
+                var match = _nextIndex < _indices.Length && _indices[_nextIndex] == position;
+                while (_nextIndex < _indices.Length && _indices[_nextIndex] == position) _nextIndex++;
+                if (match != _skipIndices) await WriteItemAsync(item, cancellationToken);
+                IsInputComplete = !_skipIndices && !_wait && _nextIndex == _indices.Length;
+            }
+            else if (_skipLast > 0)
+            {
+                _tail.Enqueue(item);
+                if (_tail.Count > _skipLast) await WriteItemAsync(_tail.Dequeue(), cancellationToken);
+            }
+            else if (!_selectionSpecified || _emitted < _first)
             {
                 _emitted++;
                 await WriteItemAsync(item, cancellationToken);
@@ -89,8 +207,13 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
             }
             else if (_last > 0)
             {
-                _tail.Enqueue(item);
                 var capacity = (long)_last + (_first == 0 ? _skip : 0);
+                // Native SelectObjectQueue overflows its Int32 bound and dequeues an empty queue on the
+                // first real record. Report that error without relying on overflow or allocating a large queue.
+                if (capacity > int.MaxValue)
+                    throw _context.ExecutionContext.CreateCmdletException("Select-Object", CommandType,
+                        "System.InvalidOperationException", "System.InvalidOperationException", "NotSpecified", "Queue empty.");
+                _tail.Enqueue(item);
                 if (_tail.Count > capacity) _tail.Dequeue();
             }
         }
@@ -98,7 +221,7 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
         public async ValueTask CompleteAsync(CancellationToken cancellationToken)
         {
             var skipTail = _first == 0 ? _skip : 0;
-            while (_tail.Count > skipTail)
+            while (_skipLast == 0 && _tail.Count > skipTail)
             {
                 await WriteItemAsync(_tail.Dequeue(), cancellationToken);
             }
@@ -110,18 +233,19 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
 
         private async ValueTask WriteItemAsync(PowerShellWasmPipelineInputItem item, CancellationToken cancellationToken)
         {
-            var fields = _properties.Count == 0 ? null : await SelectPropertiesAsync(item, _properties, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(_expandProperty))
+            List<KeyValuePair<string, object?>>? fields = null;
+            if (_properties.Count > 0)
+            {
+                try { fields = await SelectPropertiesAsync(item, _properties, _exclusions, _context, cancellationToken); }
+                catch (PowerShellWasmWildcardPattern.InvalidPatternException error) { throw WildcardError(error); }
+            }
+            if (!string.IsNullOrEmpty(_expandProperty))
             {
                 // Select-Object evaluates the projected fields once per input before resolving its expansion.
                 // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L537-L566
                 string[] names;
                 try { names = ResolveExpansion(item.Value!, _expandProperty); }
-                catch (PowerShellWasmWildcardPattern.InvalidPatternException error)
-                {
-                    throw _context.ExecutionContext.CreateStatementError("System.Management.Automation.WildcardPatternException",
-                        error.Message, "RuntimeException,Microsoft.PowerShell.Commands.SelectObjectCommand");
-                }
+                catch (PowerShellWasmWildcardPattern.InvalidPatternException error) { throw WildcardError(error); }
                 if (names.Length != 1)
                 {
                     await WriteExpansionErrorAsync(names.Length == 0 ? "ExpandPropertyNotFound" : "MutlipleExpandProperties",
@@ -152,12 +276,22 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
             object? selected = item.Value;
             if (fields is not null)
             {
-                var properties = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (name, value) in fields) properties[name] = value;
+                // Keep projected fields on a record so it formats like other note-property objects.
+                // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L485-L509
+                var properties = new PowerShellWasmCustomObject { UseCompactDisplay = true };
+                foreach (var (name, value) in fields)
+                    if (!properties.TryAdd(name, value))
+                        await WriteExpansionErrorAsync("AlreadyExistingUserSpecifiedPropertyNoExpand",
+                            $"The property cannot be processed because the property \"{name}\" already exists.",
+                            "InvalidOperation", item.Value, cancellationToken);
                 selected = properties;
             }
             await WriteSelectedAsync(item with { Value = selected }, cancellationToken);
         }
+
+        private Exception WildcardError(PowerShellWasmWildcardPattern.InvalidPatternException error) =>
+            _context.ExecutionContext.CreateStatementError("System.Management.Automation.WildcardPatternException",
+                error.Message, "RuntimeException," + CommandType);
 
         private ValueTask WriteExpansionErrorAsync(string id, string message, string category, object? input, CancellationToken token) =>
             _context.ExecutionContext.WriteCommandErrorAsync(id + ",Microsoft.PowerShell.Commands.SelectObjectCommand",
@@ -180,7 +314,7 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
 
         private bool SameSelection(object? candidate, object? previous)
         {
-            if (_properties.Count != 0 && string.IsNullOrWhiteSpace(_expandProperty) &&
+            if (_properties.Count != 0 && string.IsNullOrEmpty(_expandProperty) &&
                 candidate is Dictionary<string, object?> fields && previous is Dictionary<string, object?> priorFields)
                 return fields.Count == priorFields.Count && fields.All(pair =>
                     priorFields.TryGetValue(pair.Key, out var prior) && SameValue(prior, pair.Value));
@@ -206,188 +340,122 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
             }
             var leftText = (string?)_context.ExecutionContext.ConvertOptimizedValue("string", left);
             var rightText = (string?)_context.ExecutionContext.ConvertOptimizedValue("string", right);
-            return CultureInfo.CurrentCulture.CompareInfo.Compare(leftText, rightText, _comparison) == 0;
+            return leftText is null || rightText is null ? leftText == rightText
+                : PowerShellWasmCommandUtilities.CompareText(leftText, rightText, _comparison == CompareOptions.None) == 0;
         }
     }
 
-    private static IReadOnlyList<SelectProperty> GetProperties(PowerShellWasmCommandContext context)
+    private static IReadOnlyList<SelectProperty> GetProperties(PowerShellWasmCommandContext context, bool hasExclusions)
     {
         var properties = new List<SelectProperty>();
-        if (context.Parameters.TryGetValue("Property", out var property))
+        var property = context.Parameters.TryGetValue("Property", out var named) ? named : context.Arguments.FirstOrDefault();
+        if (property is not null)
         {
-            AddProperties(properties, property);
+            var seenDictionary = false;
+            foreach (var item in PowerShellWasmOutput.Enumerate(property))
+                properties.Add(CreateProperty(context, PowerShellWasmNoteProperties.Base(item), ref seenDictionary));
         }
 
-        foreach (var argument in context.Arguments)
-        {
-            if (argument is PowerShellWasmScriptBlock)
-            {
-                continue;
-            }
-
-            AddProperties(properties, argument);
-        }
-
+        // ExcludeProperty implies Property * even for expansion, which attaches the surviving fields as notes.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L347-L379
+        if (hasExclusions && properties.Count == 0) properties.Add(new("*", "*", HasLabel: false));
         return properties;
     }
 
-    private static void AddProperties(List<SelectProperty> properties, object? value)
+    private static SelectProperty CreateProperty(PowerShellWasmCommandContext context, object? value, ref bool seenDictionary)
     {
-        foreach (var item in PowerShellWasmCommandUtilities.EnumerateInput([value]))
-        {
-            var property = CreateProperty(item, properties.Count);
-            if (!string.IsNullOrWhiteSpace(property.Name))
-            {
-                properties.Add(property);
-            }
-        }
+        var (expression, label, _, _) = PipelinePropertyUtilities.ReadProperty(context, CommandType, value, ref seenDictionary);
+        return string.IsNullOrEmpty(label)
+            ? new(expression.ToString() ?? string.Empty, expression, HasLabel: false)
+            : new(label, expression, HasLabel: true);
     }
 
-    private static SelectProperty CreateProperty(object? value, int index)
-    {
-        if (TryAsDictionary(value, out var dictionary))
-        {
-            var name = GetAliasValue(dictionary, "Name", "Label", "N");
-            var expression = GetAliasValue(dictionary, "Expression", "E");
-            var expressionName = expression is string text && !string.IsNullOrWhiteSpace(text) ? text : null;
-            return new(
-                PowerShellWasmCommandUtilities.ToInvariantString(name ?? expressionName ?? $"Expression{index + 1}"),
-                expression ?? name,
-                IsCalculated: true);
-        }
-
-        var propertyName = PowerShellWasmCommandUtilities.ToInvariantString(value);
-        return new(propertyName, propertyName, IsCalculated: false);
-    }
-
+    // SelectObjectCommand.ProcessParameter uses the resolved member spelling unless the caller
+    // supplies a label. Filter the resolved source names before evaluating expressions or applying labels.
+    // An unmatched literal creates a null field unless excluded. Unmatched wildcards create none.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/Microsoft.PowerShell.Commands.Utility/commands/utility/Select-Object.cs#L434-L507
     private static async ValueTask<List<KeyValuePair<string, object?>>> SelectPropertiesAsync(
         PowerShellWasmPipelineInputItem item,
         IReadOnlyList<SelectProperty> properties,
+        string[]? exclusions,
+        PowerShellWasmCommandContext context,
         CancellationToken cancellationToken)
     {
         var result = new List<KeyValuePair<string, object?>>();
         foreach (var property in properties)
         {
-            foreach (var expandedProperty in ExpandProperty(item.Value, property))
+            if (property.Expression is PowerShellWasmScriptBlock script)
             {
-                result.Add(new(expandedProperty.Name, await EvaluatePropertyAsync(item, expandedProperty.Expression, cancellationToken)));
+                if (Excluded(script.SourceText ?? string.Empty)) continue;
+                if (property.Name.Length == 0)
+                    throw context.ExecutionContext.CreateCmdletException("Select-Object", CommandType, "PSArgumentException",
+                        "EmptyScriptBlockAndNoName", "InvalidArgument", "A property is an empty script block and does not provide a name.");
+                // A failed calculation contributes a null column. Its original error stays in $Error.
+                var (calculated, _) = await PipelinePropertyUtilities.EvaluateScriptAsync(
+                    context.ExecutionContext, script, item, cancellationToken);
+                result.Add(new(property.Name, calculated));
+                continue;
+            }
+            var pattern = PowerShellWasmCommandUtilities.ToInvariantString(property.Expression);
+            var names = ResolveExpansion(item.Value!, pattern, int.MaxValue);
+            if (exclusions is not null) names = names.Where(name => !Excluded(name)).ToArray();
+            if (names.Length == 0 && !HasWildcard(pattern) && !Excluded(pattern)) result.Add(new(property.Name, null));
+            if (property.HasLabel && names.Length > 1)
+            {
+                await context.ExecutionContext.WriteCommandErrorAsync("RenamingMultipleResults," + CommandType,
+                    "InvalidOperationException", "Cannot rename multiple results.", "InvalidOperation", "Select-Object",
+                    item.Value, cancellationToken);
+                continue;
+            }
+            foreach (var name in names)
+            {
+                TryReadExpansion(item.Value!, name, out var value);
+                result.Add(new(property.HasLabel ? property.Name : name, value));
             }
         }
-
         return result;
+
+        bool Excluded(string name) => exclusions is not null && Array.Exists(exclusions,
+            pattern => PowerShellWasmWildcardPattern.IsMatch(name, pattern, caseSensitive: false));
     }
 
-    private static IEnumerable<SelectProperty> ExpandProperty(object? item, SelectProperty property)
-    {
-        if (property.IsCalculated || property.Expression is not string expression || !HasWildcard(expression))
-        {
-            yield return property;
-            yield break;
-        }
-
-        foreach (var propertyName in FormatCommandUtilities.GetPropertyNames(item)
-            .Where(name => PowerShellWasmWildcardPattern.IsMatch(name, expression, caseSensitive: false)))
-        {
-            yield return new(propertyName, propertyName, IsCalculated: false);
-        }
-    }
-
-    // PSPropertyExpression resolves dictionary keys first, falling back to adapted members only when no key matches.
-    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/FormatAndOutput/common/Utilities/Mshexpression.cs
-    private static string[] ResolveExpansion(object input, string pattern)
+    // ResolveNames searches the hashtable's keys first. Only if no key matches this expression does
+    // PowerShell search the original object's attached and adapted properties together.
+    // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/FormatAndOutput/common/Utilities/Mshexpression.cs#L161-L196
+    internal static string[] ResolveExpansion(object input, string pattern, int limit = 2)
     {
         bool wildcard = HasWildcard(pattern);
         bool Matches(string name) => wildcard ? PowerShellWasmWildcardPattern.IsMatch(name, pattern, caseSensitive: false)
             : name.Equals(pattern, StringComparison.OrdinalIgnoreCase);
         var source = PowerShellWasmNoteProperties.Base(input)!;
-        IEnumerable<string> names = source is System.Collections.IDictionary ? FormatCommandUtilities.GetPropertyNames(source) : [];
-        if (input is PowerShellWasmNoteProperties view) names = view.Notes.Keys.Concat(names);
-        var data = names.Where(Matches).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
-        if (data.Length > 0) return data;
-        if (!wildcard && PowerShellWasmDotNetBridge.TryGetInstanceMember(source, pattern, out var exact) && exact is not PowerShellWasmDotNetMethod)
-            return [pattern];
+        if (source is System.Collections.IDictionary and not System.Collections.Specialized.OrderedDictionary)
+        {
+            var keys = FormatCommandUtilities.GetPropertyNames(source).Where(Matches)
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(limit).ToArray();
+            if (keys.Length > 0) return keys;
+        }
         // Limit wildcard discovery to browser-safe data properties. Scalar Count/Length from expression binding
         // are not real selected members (for instance, a string exposes Length but not Count).
-        return PowerShellWasmCommandUtilities.GetAdaptedPropertyNames(source)
-            .Where(name => Matches(name) && TryReadExpansion(input, name, out _)).Take(2).ToArray();
+        var names = PowerShellWasmCommandUtilities.GetAdaptedPropertyNames(source);
+        if (input is PowerShellWasmNoteProperties view) names = view.Notes.Keys.Concat(names);
+        var adapted = names.Where(name => Matches(name) && TryReadExpansion(input, name, out _))
+            .Take(limit).ToArray();
+        if (adapted.Length == 0 && !wildcard && PowerShellWasmDotNetBridge.TryGetInstanceMember(source, pattern, out var exact) &&
+            exact is not PowerShellWasmDotNetMethod) return [pattern];
+        return adapted;
     }
 
-    private static bool TryReadExpansion(object input, string name, out object? value)
+    internal static bool TryReadExpansion(object input, string name, out object? value)
     {
         if (input is PowerShellWasmNoteProperties view && view.Notes.TryGetValue(name, out value)) return true;
         var source = PowerShellWasmNoteProperties.Base(input)!;
-        if (source is System.Collections.IDictionary dictionary && dictionary.Contains(name))
+        if (source is System.Collections.IDictionary dictionary and not System.Collections.Specialized.OrderedDictionary && dictionary.Contains(name))
         {
             value = dictionary[name];
             return true;
         }
         if (PowerShellWasmCommandUtilities.TryGetAdaptedProperty(source, name, out value)) return true;
         return PowerShellWasmCommandUtilities.TryGetMemberValue(source, name, out value);
-    }
-
-    private static async ValueTask<object?> EvaluatePropertyAsync(
-        PowerShellWasmPipelineInputItem item,
-        object? expression,
-        CancellationToken cancellationToken)
-    {
-        if (expression is PowerShellWasmScriptBlock scriptBlock)
-        {
-            var output = await scriptBlock.InvokeCallbackAsync(item.Value, null, item.Variables,
-                PowerShellWasmScriptBlockInvocation.CalculatedProperty, cancellationToken);
-            return output.Count switch
-            {
-                0 => null,
-                1 => output[0],
-                _ => output.ToArray()
-            };
-        }
-
-        var propertyName = PowerShellWasmCommandUtilities.ToInvariantString(expression);
-        return string.IsNullOrWhiteSpace(propertyName)
-            ? null
-            : PowerShellWasmCommandUtilities.GetMemberValue(item.Value, propertyName);
-    }
-
-    private static object? GetAliasValue(IReadOnlyDictionary<string, object?> dictionary, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            if (dictionary.TryGetValue(name, out var value))
-            {
-                return value;
-            }
-        }
-
-        return null;
-    }
-
-    private static bool TryAsDictionary(object? value, out IReadOnlyDictionary<string, object?> dictionary)
-    {
-        dictionary = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-        switch (value)
-        {
-            case IReadOnlyDictionary<string, object?> readOnlyDictionary:
-                dictionary = new Dictionary<string, object?>(readOnlyDictionary, StringComparer.OrdinalIgnoreCase);
-                return true;
-            case IDictionary<string, object?> genericDictionary:
-                dictionary = new Dictionary<string, object?>(genericDictionary, StringComparer.OrdinalIgnoreCase);
-                return true;
-            case System.Collections.IDictionary legacyDictionary:
-                var converted = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-                foreach (System.Collections.DictionaryEntry entry in legacyDictionary)
-                {
-                    var key = PowerShellWasmCommandUtilities.ToInvariantString(entry.Key);
-                    if (!string.IsNullOrWhiteSpace(key))
-                    {
-                        converted[key] = entry.Value;
-                    }
-                }
-
-                dictionary = converted;
-                return true;
-            default:
-                return false;
-        }
     }
 
     private static bool HasWildcard(string value)
@@ -400,5 +468,5 @@ internal sealed class SelectObjectCommand : IPowerShellWasmPipelineCommand
         return false;
     }
 
-    private sealed record SelectProperty(string Name, object? Expression, bool IsCalculated);
+    private sealed record SelectProperty(string Name, object? Expression, bool HasLabel);
 }

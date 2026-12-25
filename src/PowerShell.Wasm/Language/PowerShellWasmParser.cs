@@ -1463,7 +1463,9 @@ public sealed partial class PowerShellWasmParser
         var arguments = new List<CommandArgumentAst>();
         var position = 1;
         var commandName = GetCommandName(tokens[0]);
-        while (position < tokens.Count && Contiguous(tokens[position - 1], tokens[position]) &&
+        // CommandRule consumes & or . before parsing the invocation target, even without a space.
+        // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/Parser.cs#L6489-L6504
+        while (commandName is not ("&" or ".") && position < tokens.Count && Contiguous(tokens[position - 1], tokens[position]) &&
             tokens[position].Kind is PowerShellWasmTokenKind.Identifier or PowerShellWasmTokenKind.Parameter or
                 PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral or
                 PowerShellWasmTokenKind.Variable or PowerShellWasmTokenKind.Number or PowerShellWasmTokenKind.DollarLParen)
@@ -1648,36 +1650,44 @@ public sealed partial class PowerShellWasmParser
         out CommandParameterAst parameter)
     {
         parameter = null!;
-        if (HasQuotedSuffix(tokens, position) || !TryGetOperatorParameterName(tokens[position].Kind, out var parameterName))
+        if (HasQuotedSuffix(tokens, position) || !TryGetOperatorParameterName(tokens[position], out var parameterName))
         {
             return false;
         }
 
-        // In command argument mode -as is a parameter. Expression groups keep the infix operator.
+        // In command argument mode -as, -not and -f are parameters. Expression groups keep their operators.
         // ScanParameter preserves the supplied spelling, including punctuation such as "-as+1".
         // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L3184-L3327
-        if (tokens[position].Kind == PowerShellWasmTokenKind.Ias)
+        if (tokens[position].Kind is PowerShellWasmTokenKind.Ias or PowerShellWasmTokenKind.Not or PowerShellWasmTokenKind.Format)
         {
             if (!TryReadLiteralParameter(tokens, ref position, out var literal)) return false;
             parameterName = literal.Text[1..];
         }
         else position++;
+        var inline = parameterName.EndsWith(':');
+        if (inline) parameterName = parameterName[..^1];
+        else if (position < tokens.Count && tokens[position].Kind == PowerShellWasmTokenKind.Colon)
+        {
+            inline = true;
+            position++;
+        }
         if (position >= tokens.Count ||
             tokens[position].Kind == PowerShellWasmTokenKind.Parameter || IsEndOfParameters(tokens[position]) ||
             IsSplatStart(tokens, position) ||
             IsOperatorParameter(tokens, position))
         {
+            if (inline) throw new InvalidOperationException($"Expected a value after '-{parameterName}:'.");
             parameter = new(parameterName, null);
             return true;
         }
 
         var argumentTokens = ReadCommandArgument(tokens, ref position);
-        parameter = new(parameterName, ParseParameterArgumentExpression(parameterName, argumentTokens));
+        parameter = new(parameterName, ParseParameterArgumentExpression(parameterName, argumentTokens)) { IsInlineValue = inline };
         return true;
     }
 
     private static bool IsOperatorParameter(IReadOnlyList<PowerShellWasmToken> tokens, int position) =>
-        position < tokens.Count && !HasQuotedSuffix(tokens, position) && TryGetOperatorParameterName(tokens[position].Kind, out _);
+        position < tokens.Count && !HasQuotedSuffix(tokens, position) && TryGetOperatorParameterName(tokens[position], out _);
 
     // CheckOperatorInCommandMode leaves a dash pair in a larger word (e.g. --flag) as argument text.
     // https://github.com/PowerShell/PowerShell/blob/411d5fee10110d9881a909804f9d4eb1a06052ea/src/System.Management.Automation/engine/parser/tokenizer.cs#L3340-L3360
@@ -1731,43 +1741,23 @@ public sealed partial class PowerShellWasmParser
         position + 1 < tokens.Count && Contiguous(tokens[position], tokens[position + 1]) &&
         tokens[position + 1].Kind is PowerShellWasmTokenKind.StringLiteral or PowerShellWasmTokenKind.ExpandableStringLiteral;
 
-    private static bool TryGetOperatorParameterName(PowerShellWasmTokenKind kind, out string name)
+    private static bool TryGetOperatorParameterName(PowerShellWasmToken token, out string name)
     {
-        name = kind switch
-        {
-            PowerShellWasmTokenKind.Ias => "As",
-            PowerShellWasmTokenKind.Ieq => "EQ",
-            PowerShellWasmTokenKind.Ine => "NE",
-            PowerShellWasmTokenKind.Ige => "GE",
-            PowerShellWasmTokenKind.Igt => "GT",
-            PowerShellWasmTokenKind.Ilt => "LT",
-            PowerShellWasmTokenKind.Ile => "LE",
-            PowerShellWasmTokenKind.Ilike => "Like",
-            PowerShellWasmTokenKind.Inotlike => "NotLike",
-            PowerShellWasmTokenKind.Imatch => "Match",
-            PowerShellWasmTokenKind.Inotmatch => "NotMatch",
-            PowerShellWasmTokenKind.Icontains => "Contains",
-            PowerShellWasmTokenKind.Inotcontains => "NotContains",
-            PowerShellWasmTokenKind.Iin => "In",
-            PowerShellWasmTokenKind.Inotin => "NotIn",
-            PowerShellWasmTokenKind.Ceq => "CEQ",
-            PowerShellWasmTokenKind.Cne => "CNE",
-            PowerShellWasmTokenKind.Cge => "CGE",
-            PowerShellWasmTokenKind.Cgt => "CGT",
-            PowerShellWasmTokenKind.Clt => "CLT",
-            PowerShellWasmTokenKind.Cle => "CLE",
-            PowerShellWasmTokenKind.Clike => "CLike",
-            PowerShellWasmTokenKind.Cnotlike => "CNotLike",
-            PowerShellWasmTokenKind.Cmatch => "CMatch",
-            PowerShellWasmTokenKind.Cnotmatch => "CNotMatch",
-            PowerShellWasmTokenKind.Ccontains => "CContains",
-            PowerShellWasmTokenKind.Cnotcontains => "CNotContains",
-            PowerShellWasmTokenKind.Cin => "CIn",
-            PowerShellWasmTokenKind.Cnotin => "CNotIn",
-            _ => string.Empty
-        };
-
-        return name.Length > 0;
+        // Keep the user's casing and alias for command binding and diagnostics. A bare ! is an argument.
+        // https://github.com/PowerShell/PowerShell/blob/d81a58a5e0863fd40f152eb65fad7c8e4a74a8da/src/System.Management.Automation/engine/parser/tokenizer.cs#L4750-L4772
+        var parameter = token.Kind == PowerShellWasmTokenKind.Not && token.Text != "!" || token.Kind is
+            PowerShellWasmTokenKind.Format or PowerShellWasmTokenKind.Ias or PowerShellWasmTokenKind.Ieq or
+            PowerShellWasmTokenKind.Ine or PowerShellWasmTokenKind.Ige or PowerShellWasmTokenKind.Igt or
+            PowerShellWasmTokenKind.Ilt or PowerShellWasmTokenKind.Ile or PowerShellWasmTokenKind.Ilike or
+            PowerShellWasmTokenKind.Inotlike or PowerShellWasmTokenKind.Imatch or PowerShellWasmTokenKind.Inotmatch or
+            PowerShellWasmTokenKind.Icontains or PowerShellWasmTokenKind.Inotcontains or PowerShellWasmTokenKind.Iin or
+            PowerShellWasmTokenKind.Inotin or PowerShellWasmTokenKind.Ceq or PowerShellWasmTokenKind.Cne or
+            PowerShellWasmTokenKind.Cge or PowerShellWasmTokenKind.Cgt or PowerShellWasmTokenKind.Clt or
+            PowerShellWasmTokenKind.Cle or PowerShellWasmTokenKind.Clike or PowerShellWasmTokenKind.Cnotlike or
+            PowerShellWasmTokenKind.Cmatch or PowerShellWasmTokenKind.Cnotmatch or PowerShellWasmTokenKind.Ccontains or
+            PowerShellWasmTokenKind.Cnotcontains or PowerShellWasmTokenKind.Cin or PowerShellWasmTokenKind.Cnotin;
+        name = parameter ? token.Text[1..] : string.Empty;
+        return parameter;
     }
 
     private static IReadOnlyList<PowerShellWasmToken> ReadCommandArgument(IReadOnlyList<PowerShellWasmToken> tokens, ref int position)
